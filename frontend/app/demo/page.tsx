@@ -84,7 +84,7 @@ export default function DemoPage() {
             <div className="desk-wrap">
                 <header className="desk-header">
                     <Link href="/demo" className="desk-wordmark" aria-label="TimeRead demo">Time<span>Read</span></Link>
-                    <nav aria-label="Demo navigation"><Link href="/access">Private library <span aria-hidden="true">↗</span></Link></nav>
+                    <nav aria-label="Demo navigation"><Link href="/access?from=demo">Private library <span aria-hidden="true">↗</span></Link></nav>
                 </header>
                 {view === "finished" && selection ? <ReadingOutcome pick={selection.pick} onBack={returnToDesk} /> : (
                     <>

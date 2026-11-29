@@ -5,6 +5,7 @@ import ArchiveList from "@/components/ArchiveList";
 import RSSFeedInput from "@/components/RSSFeedInput";
 import UrlIngestPanel from "@/components/UrlIngestPanel";
 import Reader from "@/components/Reader";
+import DeviceLink from "@/components/DeviceLink";
 import { DeskHeader } from "@/components/ReadingDesk";
 import "../reading-desk.css";
 import { getArticleReadingPlan, type ArchiveItem, type RecommendResponse } from "@/lib/api";
@@ -121,6 +122,7 @@ export default function ArchivePage() {
                             )}
                         </section>
                         <RSSFeedInput onSaved={refresh} />
+                        <DeviceLink />
                     </aside>
                 </div>
             </div>

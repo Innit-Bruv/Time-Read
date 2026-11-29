@@ -2,6 +2,7 @@ import { createHmac, timingSafeEqual } from "node:crypto";
 
 export const ownerCookie = "timeread-owner";
 export const ownerSessionSeconds = 180 * 24 * 60 * 60;
+export const deviceLinkMinutes = 15;
 
 function signature(purpose: "link" | "device", expiry: string) {
     const secret = process.env.INTERNAL_API_SECRET?.trim();
@@ -29,4 +30,10 @@ export function exchangePrivateLink(token: string) {
     if (!validToken("link", token)) return;
     const expiry = String(Math.floor(Date.now() / 1000) + ownerSessionSeconds);
     return `${expiry}.${signature("device", expiry)}`;
+}
+
+export function createDeviceLinkToken() {
+    const expiresAt = Math.floor(Date.now() / 1000) + deviceLinkMinutes * 60;
+    const proof = signature("link", String(expiresAt));
+    if (proof) return { token: `${expiresAt}.${proof}`, expires_at: expiresAt };
 }

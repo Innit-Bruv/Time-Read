@@ -45,7 +45,7 @@ Open [the local demo](http://localhost:3000/demo) for sample content. Set `GEMIN
 
 - Save a link from the home page or the library. The library also imports RSS/Atom feeds and accepts PDFs with selectable text. Browser uploads support files up to 4 MB. Public PDF links and direct backend uploads support up to 20 MiB.
 - To install the extension, load `extension/` as an unpacked extension in Chrome or Edge. Set its API URL to the **frontend** origin and its capture token to the frontend's `CAPTURE_API_TOKEN`. Existing installations using `INTERNAL_API_SECRET` still work when a separate capture token is unset.
-- On devices that support installed web share targets, share a link to TimeRead from a browser with private library access. On other devices, paste the link into TimeRead.
+- On devices that support installed web share targets, share a link to TimeRead from a browser with private library access. On other devices, paste the link into TimeRead. Use **Open on another device** in the library to create a private link from any connected browser.
 - The desk shows a pick as soon as it opens. Change the time to get a new fit, try another pick, or revisit an older save. **Almost done** surfaces a short piece of reading you’ve already started. Use **Save & exit** to pick up where you stopped. Private article reads require a connection.
 
 ## Verify
