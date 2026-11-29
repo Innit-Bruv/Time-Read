@@ -1,13 +1,44 @@
+import type { ReactNode } from "react";
 import type { BriefingResponse } from "@/lib/api";
 import { formatReadingTime } from "@/lib/utils";
 
 export type RouteProgress = "ready" | "saved" | "finished";
 
-export default function SessionPlan({ edition, onRead, onNewSession, progress = "ready", busy }: {
+function focusOutcome(heading: HTMLHeadingElement | null) {
+    heading?.focus();
+}
+
+export function SessionOutcome({ edition, progress, onNewSession, children }: {
+    edition: BriefingResponse;
+    progress: Exclude<RouteProgress, "ready">;
+    onNewSession: () => void;
+    children: ReactNode;
+}) {
+    const finished = progress === "finished";
+    const titles = new Map(edition.reading_route?.items.map((item) => [item.content_id, item.title]));
+    return (
+        <div className="desk-session-outcome">
+            <section className="desk-plan desk-plan-result" aria-labelledby="session-outcome">
+                <h1 id="session-outcome" tabIndex={-1} ref={focusOutcome}>
+                    {finished ? "Session complete." : "Session paused."}
+                </h1>
+                <p className="text-sm text-muted">
+                    {finished ? "You finished the planned excerpts from these reads." : "You left before the end of the reading route."}
+                </p>
+                {finished && <ul className="desk-plan-sources">{[...titles].map(([id, title]) => <li key={id}>{title}</li>)}</ul>}
+                <button type="button" className="desk-primary" onClick={onNewSession}>Start a new session</button>
+            </section>
+            <details className="desk-review-briefing">
+                <summary className="desk-link">Review the briefing</summary>
+                {children}
+            </details>
+        </div>
+    );
+}
+
+export default function SessionPlan({ edition, onRead, busy }: {
     edition: BriefingResponse;
     onRead: () => void;
-    onNewSession?: () => void;
-    progress?: RouteProgress;
     busy?: boolean;
 }) {
     const route = edition.reading_route;
@@ -35,18 +66,10 @@ export default function SessionPlan({ edition, onRead, onNewSession, progress = 
                 {route && <div className="desk-plan-row"><dt>Read the originals</dt><dd>{formatReadingTime(readTime)}</dd></div>}
             </dl>
             {titles.length > 0 && <ul className="desk-plan-sources">{titles.map(([contentId, title]) => <li key={contentId}>{title}</li>)}</ul>}
-            {route && progress === "ready" && (
+            {route && (
                 <button type="button" className="desk-primary" disabled={busy} onClick={onRead}>
                     Start the reading route <span aria-hidden="true">→</span>
                 </button>
-            )}
-            {route && progress !== "ready" && (
-                <div className="space-y-2">
-                    <p role="status" className="text-sm font-semibold">
-                        {progress === "finished" ? "Reading route complete." : "Reading route paused."}
-                    </p>
-                    {onNewSession && <button type="button" className="desk-link text-sm" onClick={onNewSession}>Start a new session</button>}
-                </div>
             )}
             {!route && <p className="text-sm text-muted">The briefing is ready. No cited excerpt fits the remaining time.</p>}
         </aside>

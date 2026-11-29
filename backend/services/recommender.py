@@ -15,6 +15,7 @@ from services.text_utils import DISPLAY_WPM, count_words, split_paragraphs
 
 logger = logging.getLogger(__name__)
 MAX_CHUNK_MINUTES = 10
+SECTION_HEADING = re.compile(r"^#{1,6}[ \t]+(.+?)(?:[ \t]+#+)?$")
 
 
 @dataclass
@@ -48,7 +49,8 @@ def _articles(db: Session, content_ids: list[uuid.UUID] | None = None) -> dict[u
         .join(Segment, Segment.content_id == Content.id)
         .outerjoin(progress, progress.c.segment_id == Segment.id)
         .filter(Content.status == "ready", Content.is_deleted.is_(False))
-        .options(load_only(Content.title, Content.source, Content.author, Content.content_type, Content.is_finished))
+        .options(load_only(Content.title, Content.source, Content.author, Content.content_type, Content.is_finished,
+                           Content.cover_image))
         .order_by(Content.created_at, Content.id, Segment.segment_index)
     )
     if content_ids is None:
@@ -145,6 +147,88 @@ def _pack(items: list[dict]) -> dict:
         "session_id": uuid.uuid4(),
         "total_estimated_time": round(sum(item["estimated_time"] for item in items), 3),
         "items": items,
+    }
+
+
+def _single_read(article: Article, budget: int) -> tuple[dict | None, int]:
+    paragraphs_by_segment = [(segment, start, split_paragraphs(segment.text)) for segment, start in article.remaining]
+    remaining_words = sum(count_words(p) for _, start, paragraphs in paragraphs_by_segment for p in paragraphs[start:])
+    contiguous = all(
+        previous.segment_index + 1 == current.segment_index and not start
+        for (previous, _, _), (current, start, _) in zip(paragraphs_by_segment, paragraphs_by_segment[1:])
+    )
+    if not contiguous or remaining_words <= 0:
+        return None, 0
+
+    opening = ""
+    selected: list[dict] = []
+    stop = None
+    words = 0
+    fence = ""
+    for segment, start, paragraphs in paragraphs_by_segment:
+        portion = 0
+        for index, paragraph in enumerate(paragraphs):
+            heading = SECTION_HEADING.fullmatch(paragraph) if not fence else None
+            for line in paragraph.splitlines():
+                marker = re.match(r"^\s{0,3}(`{3,}|~{3,})", line)
+                if marker and (not fence or marker[1][0] == fence[0]):
+                    fence = "" if fence else marker[1]
+            if index < start:
+                continue
+            if not opening and not fence and not heading and not paragraph.startswith(("![", "```", "~~~")):
+                preview = re.sub(r"!?\[([^\]]+)\]\([^)]*\)", r"\1", paragraph)
+                preview = re.sub(r"\*\*|__|~~|`", "", preview).lstrip("> ").split()
+                if len(preview) >= 8:
+                    opening = " ".join(preview[:34]) + ("…" if len(preview) > 34 else "")
+            if heading and words >= budget / 2:
+                items = [*selected, _item(article, segment, start, index, portion)] if portion else selected.copy()
+                stop = {"plan": _pack(items), "next_heading": heading[1]}
+            count = count_words(paragraph)
+            if words + count > budget:
+                if not stop:
+                    return None, remaining_words
+                return {**stop, "resume": article.in_progress, "opening": opening}, remaining_words
+            portion += count
+            words += count
+        if portion:
+            selected.append(_item(article, segment, start, len(paragraphs), portion))
+
+    if not selected:
+        return None, remaining_words
+    return {"plan": _pack(selected), "resume": article.in_progress, "opening": opening}, remaining_words
+
+
+def reading_picks(db: Session, time_budget: float) -> dict:
+    """Return a small set of single reads with a complete ending or an explicit section break."""
+    budget = int(Decimal(str(time_budget)) * DISPLAY_WPM)
+    scored = []
+    full_lengths = []
+    for index, article in enumerate(unread_articles(db)):
+        candidate, length = _single_read(article, budget)
+        if length:
+            full_lengths.append(length)
+        if not candidate:
+            continue
+        candidate["cover_image"] = article.content.cover_image
+        minutes = candidate["plan"]["total_estimated_time"]
+        closes = not candidate.get("next_heading")
+        substantial = minutes >= min(2, time_budget / 2)
+        if closes and substantial:
+            tier = 0 if candidate["resume"] else 1
+        else:
+            tier = 3 if closes else 2
+        scored.append((tier, -minutes, -index, candidate))
+
+    ordered = sorted(scored)
+    quick_finish = next((
+        pick for _, _, _, pick in ordered[1:]
+        if pick["resume"] and not pick.get("next_heading") and pick["plan"]["total_estimated_time"] <= 2
+    ), None)
+    return {
+        "picks": [candidate for _, _, _, candidate in ordered[:3]],
+        "rediscovered": max(ordered[1:], key=lambda row: row[2])[3] if len(ordered) > 1 else None,
+        "quick_finish": quick_finish,
+        "shortest_full_minutes": min(full_lengths) / DISPLAY_WPM if full_lengths else None,
     }
 
 

@@ -286,3 +286,22 @@ export function getBriefing(request: BriefingRequest): Promise<BriefingResponse>
     body: JSON.stringify(request),
   });
 }
+
+export interface ReadingPick {
+  plan: RecommendResponse;
+  resume: boolean;
+  opening: string;
+  next_heading: string | null;
+  cover_image: string | null;
+}
+
+export interface ReadingPicks {
+  picks: ReadingPick[];
+  shortest_full_minutes: number | null;
+  rediscovered: ReadingPick | null;
+  quick_finish: ReadingPick | null;
+}
+
+export function getReadingPicks(timeBudget: number): Promise<ReadingPicks> {
+  return apiFetch("/api/recommend/picks", { params: { time_budget: String(timeBudget) } });
+}

@@ -116,12 +116,15 @@ def _sources(db: Session, request: BriefingRequest, query: set[str]) -> list[Art
 def _article_passages(article: Article, query: set[str], max_words: int) -> list[BriefingPassage]:
     passages = []
     frequency = Counter()
+    title_matches = bool(query & _terms(article.content.title))
     for segment, start in article.remaining:
         for index, paragraph in enumerate(split_paragraphs(segment.text)[start:], start):
             text = _clip(paragraph, max_words)
             if count_words(text) < 3:
                 continue
             terms = _terms(text)
+            if query and not title_matches and not query.intersection(terms):
+                continue
             frequency.update(terms)
             passages.append((segment.segment_index, index, text, terms))
 

@@ -3,7 +3,7 @@
 import { useState } from "react";
 import useSWR from "swr";
 import BriefingEdition from "@/components/BriefingEdition";
-import SessionPlan, { type RouteProgress } from "@/components/SessionPlan";
+import SessionPlan, { SessionOutcome, type RouteProgress } from "@/components/SessionPlan";
 import Reader from "@/components/Reader";
 import { getArticleReadingPlan, getBriefing, type BriefingRequest, type RecommendResponse } from "@/lib/api";
 
@@ -60,6 +60,16 @@ export default function BriefingView({ batch, request, onBack }: {
         );
     }
 
+    if (edition && routeProgress !== "ready") {
+        return (
+            <SessionOutcome edition={edition} progress={routeProgress} onNewSession={onBack}>
+                {sourceError && <p role="alert" className="mb-4 desk-error">{sourceError}</p>}
+                <BriefingEdition edition={edition} topic={request.topic}
+                    onRead={(passage) => readSource(passage.content_id)} opening={opening} />
+            </SessionOutcome>
+        );
+    }
+
     const currentSources = edition?.evidence.map((passage) => passage.content_id) ?? [];
     const nextExclusions = [...new Set([...excluded, ...excerptSources, ...currentSources])];
 
@@ -78,11 +88,11 @@ export default function BriefingView({ batch, request, onBack }: {
                 <div className={request.include_reading_route ? "desk-session-grid" : "mx-auto max-w-[720px]"}>
                     <div className="min-w-0">
                         <BriefingEdition edition={edition} topic={request.topic}
-                            onRead={edition.reading_route && routeProgress === "ready"
+                            onRead={edition.reading_route
                                 ? undefined
                                 : (passage) => readSource(passage.content_id)}
                             opening={opening} />
-                        {edition.reading_route && routeProgress === "ready" && !error && (
+                        {edition.reading_route && !error && (
                             <div className="desk-mobile-continue mb-4">
                                 <button type="button" className="desk-primary" disabled={isValidating || !!opening} onClick={openRoute}>
                                     Continue to the originals <span aria-hidden="true">→</span>
@@ -111,8 +121,7 @@ export default function BriefingView({ batch, request, onBack }: {
                         )}
                     </div>
                     {request.include_reading_route && (
-                        <SessionPlan edition={edition} busy={isValidating || !!opening || !!error} onRead={openRoute}
-                            onNewSession={onBack} progress={routeProgress} />
+                        <SessionPlan edition={edition} busy={isValidating || !!opening || !!error} onRead={openRoute} />
                     )}
                 </div>
             )}

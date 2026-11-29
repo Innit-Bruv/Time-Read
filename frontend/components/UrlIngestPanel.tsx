@@ -5,10 +5,14 @@ import { ingestContent, getContentStatus } from "@/lib/api";
 
 type SaveState = "idle" | "saving" | "processing" | "ready" | "error";
 
-export default function UrlIngestPanel({ onSaved }: { onSaved?: () => void }) {
+export default function UrlIngestPanel({ onSaved, onRead }: {
+    onSaved?: () => void;
+    onRead?: (contentId: string) => void;
+}) {
     const [url, setUrl] = useState("");
     const [saveState, setSaveState] = useState<SaveState>("idle");
     const [errorMsg, setErrorMsg] = useState("");
+    const [readyId, setReadyId] = useState<string | null>(null);
     const pollRef = useRef<ReturnType<typeof setInterval> | null>(null);
     const active = useRef(true);
 
@@ -38,6 +42,7 @@ export default function UrlIngestPanel({ onSaved }: { onSaved?: () => void }) {
                 if (!active.current) return;
                 if (status.status === "ready") {
                     if (pollRef.current) clearInterval(pollRef.current);
+                    setReadyId(contentId);
                     setSaveState("ready");
                     onSaved?.();
                 } else if (status.status === "failed") {
@@ -65,7 +70,10 @@ export default function UrlIngestPanel({ onSaved }: { onSaved?: () => void }) {
             const result = await ingestContent({ url: trimmed });
             if (!active.current) return;
             onSaved?.();
-            if (result.status === "ready") setSaveState("ready");
+            if (result.status === "ready") {
+                setReadyId(result.content_id);
+                setSaveState("ready");
+            }
             else startPolling(result.content_id);
         } catch (err) {
             setErrorMsg(err instanceof Error ? err.message : "Failed to ingest content");
@@ -93,17 +101,17 @@ export default function UrlIngestPanel({ onSaved }: { onSaved?: () => void }) {
         idle: errorMsg,
         saving: "Saving...",
         processing: "Processing — this takes a few seconds",
-        ready: "Ready! Check your library.",
+        ready: "Ready to read.",
         error: errorMsg,
     }[saveState];
 
     return (
-        <div className="space-y-4">
+        <div className="url-ingest-panel space-y-3">
             <div className="flex items-center gap-3 text-accent">
                 <h3 className="font-bold">Save a link</h3>
             </div>
             <input
-                className="w-full bg-[#1f1b13] border border-accent/10 rounded-lg px-4 py-3 text-sm focus:ring-1 focus:ring-accent focus:border-accent outline-none text-slate-100"
+                className="desk-capture-field w-full border rounded-md px-4 py-3 text-sm"
                 placeholder="https://example.com/article"
                 type="url"
                 value={url}
@@ -119,17 +127,16 @@ export default function UrlIngestPanel({ onSaved }: { onSaved?: () => void }) {
             {statusText && (
                 <p role={saveState === "error" ? "alert" : "status"} className={`text-xs ${statusColor}`}>{statusText}</p>
             )}
-            <button
-                className={`w-full py-3 rounded-lg font-bold text-sm transition-all disabled:opacity-40 ${
-                    saveState === "ready"
-                        ? "bg-green-500/20 text-green-400 border border-green-500/30"
-                        : "bg-accent text-[#0f0f0f] hover:opacity-90"
-                }`}
+            {saveState === "ready" && readyId && onRead ? (
+                <button className="desk-primary w-full" type="button" onClick={() => onRead(readyId)}>Open saved article</button>
+            ) : <button
+                type="button"
+                className="desk-primary w-full"
                 onClick={handleIngest}
                 disabled={saveState === "saving" || saveState === "processing" || saveState === "ready" || !url.trim()}
             >
                 {buttonLabel}
-            </button>
+            </button>}
         </div>
     );
 }

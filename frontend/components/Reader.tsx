@@ -14,6 +14,7 @@ interface ReaderProps {
     resumePositions?: Record<string, number>;
     onEndSession: () => void;
     onFinishSession?: () => void;
+    nextSection?: string;
     onRequestRound2?: () => Promise<void>;
     segmentOverride?: Record<string, SegmentResponse>;
 }
@@ -135,7 +136,7 @@ function ReadingSettings({ appearance, onChange }: { appearance: Appearance; onC
     );
 }
 
-export default function Reader({ items, resumePositions, onEndSession, onFinishSession, onRequestRound2, segmentOverride }: ReaderProps) {
+export default function Reader({ items, resumePositions, onEndSession, onFinishSession, nextSection, onRequestRound2, segmentOverride }: ReaderProps) {
     const [index, setIndex] = useState(0);
     const [appearance, setAppearance] = useState(readAppearance);
     const { groups, totalTime } = useMemo(() => groupReads(items), [items]);
@@ -160,6 +161,7 @@ export default function Reader({ items, resumePositions, onEndSession, onFinishS
             appearance={appearance}
             onAppearance={changeAppearance}
             nextItem={groups[index + 1]?.items[0]}
+            nextSection={index + 1 === groups.length ? nextSection : undefined}
             onNext={() => index + 1 === groups.length ? (onFinishSession ?? onEndSession)() : setIndex(index + 1)}
             onExit={onEndSession}
             onRequestRound2={onRequestRound2}
@@ -171,7 +173,7 @@ export default function Reader({ items, resumePositions, onEndSession, onFinishS
 
 function ReadingArticle({
     items, index, count, totalTime, articleMinutes, completedTime, appearance, onAppearance,
-    nextItem, onNext, onExit, onRequestRound2, resumePositions, previews,
+    nextItem, nextSection, onNext, onExit, onRequestRound2, resumePositions, previews,
 }: {
     items: RecommendItem[];
     index: number;
@@ -182,6 +184,7 @@ function ReadingArticle({
     appearance: Appearance;
     onAppearance: (value: Appearance) => void;
     nextItem?: RecommendItem;
+    nextSection?: string;
     onNext: () => void;
     onExit: () => void;
     onRequestRound2?: () => Promise<void>;
@@ -493,13 +496,14 @@ function ReadingArticle({
                                 {nextItem && nextItem.content_id !== item.content_id && (
                                     <p className="reader-up-next">Up next <strong>{nextItem.title}</strong></p>
                                 )}
-                                {items.at(-1)?.paragraph_end != null && !nextItem && (
+                                {nextSection && <p className="reader-up-next">Next section <strong>{nextSection}</strong></p>}
+                                {!nextSection && items.at(-1)?.paragraph_end != null && !nextItem && (
                                     <p className="reader-up-next">Your next session can pick up here.</p>
                                 )}
                                 <button type="button" className="reader-continue" disabled={saving} onClick={() => navigate(true, onNext)}>
                                     <span>{saving ? "Saving…" : nextItem
                                         ? nextItem.content_id === item.content_id ? "Continue reading" : "Next read"
-                                        : resumePositions ? "Finish article" : "Finish session"}</span>
+                                        : nextSection ? "Stop here" : resumePositions ? "Finish article" : "Finish session"}</span>
                                     <span aria-hidden="true">→</span>
                                 </button>
                                 {!nextItem && onRequestRound2 && (

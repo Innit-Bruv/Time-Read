@@ -6,11 +6,11 @@ from sqlalchemy.orm import Session
 from auth import verify_api_key
 from db.database import get_db
 from models.schemas import (
-    AutoPackRequest, BriefingRequest, BriefingResponse, RecommendRequest, RecommendResponse, TimeBudget,
+    AutoPackRequest, BriefingRequest, BriefingResponse, ReadingPicks, RecommendRequest, RecommendResponse, TimeBudget,
 )
 from services.briefing import build_briefing
 from services.llm_parser import parse_query
-from services.recommender import auto_pack, generate_pack
+from services.recommender import auto_pack, generate_pack, reading_picks
 
 router = APIRouter(dependencies=[Depends(verify_api_key)])
 budget_validator = TypeAdapter(TimeBudget)
@@ -44,6 +44,11 @@ def recommend_auto_pack(req: AutoPackRequest, db: Session = Depends(get_db)):
     if not pack["items"]:
         raise HTTPException(status_code=404, detail="No unread items fit. Try more time or change your preferences.")
     return pack
+
+
+@router.get("/recommend/picks", response_model=ReadingPicks)
+def recommend_picks(time_budget: TimeBudget, db: Session = Depends(get_db)):
+    return reading_picks(db, time_budget)
 
 
 @router.post("/recommend/briefing", response_model=BriefingResponse)

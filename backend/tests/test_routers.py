@@ -154,6 +154,45 @@ def test_auto_pack_uses_multiple_segments_of_one_article(client, article):
     assert pack["total_estimated_time"] == 6
 
 
+def test_reading_picks_offer_one_whole_read_and_omit_unmarked_cutoffs(client, article):
+    long, _ = article("No section breaks", paragraphs(650, 550))
+    short, _ = article("A complete piece", paragraphs(350, 300))
+    result = client.get("/recommend/picks?time_budget=5").json()
+    assert result["shortest_full_minutes"] == 3.25
+    assert len(result["picks"]) == 1 and result["rediscovered"] is None
+    pick = result["picks"][0]
+    assert {item["content_id"] for item in pick["plan"]["items"]} == {short}
+    assert pick["plan"]["total_estimated_time"] == 3.25
+    assert pick["plan"]["items"][0]["paragraph_start"] == 0
+    assert not pick["resume"] and pick["next_heading"] is None
+    assert long != short
+    assert client.get("/recommend/picks?time_budget=1").json() == {
+        "picks": [], "shortest_full_minutes": 3.25, "rediscovered": None, "quick_finish": None,
+    }
+
+
+def test_reading_picks_stop_before_heading_and_resume_the_next_section(client, article):
+    content, (first, second) = article(
+        "An essay in two parts",
+        paragraphs(300, 300),
+        "## What happened next\n\n" + paragraphs(300, 350),
+    )
+    result = client.get("/recommend/picks?time_budget=5").json()["picks"][0]
+    assert result["next_heading"] == "What happened next"
+    assert [item["segment_id"] for item in result["plan"]["items"]] == [first]
+    assert result["plan"]["total_estimated_time"] == 3
+    assert client.post("/session/track", json={
+        "segment_id": first, "paragraph_end": 2, "words_read": 600, "time_spent": 150,
+    }).status_code == 200
+    article("A new piece", paragraphs(400, 400))
+    result = client.get("/recommend/picks?time_budget=5").json()
+    pick = result["picks"][0]
+    assert pick["resume"] and pick["next_heading"] is None
+    assert {item["content_id"] for item in pick["plan"]["items"]} == {content}
+    assert pick["plan"]["items"][0]["segment_id"] == second
+    assert pick["plan"]["items"][0]["paragraph_start"] == 0
+
+
 def test_reading_position_is_monotonic_across_topic_manual_and_archive(client, article, db_session):
     content, (first, second) = article("Space newsletter", paragraphs(100, 100, 100), paragraphs(200), content_type="substack")
     article("Space article", paragraphs(200))

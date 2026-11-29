@@ -7,15 +7,14 @@ import BriefingView from "@/components/BriefingView";
 import Reader from "@/components/Reader";
 import ReadingDesk, { DeskHeader, type DeskMode } from "@/components/ReadingDesk";
 import ReadingPack from "@/components/ReadingPack";
-import { createManualSession, getArticleReadingPlan, getRecommendations, type ArchiveItem, type RecommendResponse } from "@/lib/api";
+import { createManualSession, getArticleReadingPlan, getRecommendations, type ReadingPick, type RecommendResponse } from "@/lib/api";
 import "./reading-desk.css";
 
-type View = "home" | "suggested" | "customize" | "reading" | "briefing";
+type View = "home" | "suggested" | "customize" | "reading" | "briefing" | "complete";
 
 export default function Home() {
     const [view, setView] = useState<View>("home");
     const [time, setTime] = useState<number | null>(10);
-    const [mode, setMode] = useState<DeskMode>("guided");
     const [topic, setTopic] = useState("");
     const [type, setType] = useState("");
     const [briefingBatch, setBriefingBatch] = useState(0);
@@ -23,24 +22,35 @@ export default function Home() {
     const [opening, setOpening] = useState<string | null>(null);
     const [error, setError] = useState("");
     const [pack, setPack] = useState<RecommendResponse | null>(null);
+    const [pick, setPick] = useState<ReadingPick | null>(null);
     const [selectedIds, setSelectedIds] = useState<string[]>([]);
 
     function returnToDesk() {
         setError("");
+        setPick(null);
         setView("home");
         window.scrollTo(0, 0);
     }
 
-    function startSession() {
+    function startSession(choice: DeskMode) {
         if (!time) return;
         setError("");
-        if (mode === "originals") {
+        setPick(null);
+        if (choice === "originals") {
             setView("suggested");
         } else {
             setBriefingBatch(Date.now());
             setView("briefing");
         }
         window.scrollTo(0, 0);
+    }
+
+    function startPick(selection: ReadingPick) {
+        if (opening) return;
+        setSelectedIds([]);
+        setPick(selection);
+        setPack(selection.plan);
+        setView("reading");
     }
 
     async function customize() {
@@ -61,12 +71,13 @@ export default function Home() {
         }
     }
 
-    async function openSavedRead(item: ArchiveItem) {
+    async function openSavedRead(item: { content_id: string }) {
         if (opening) return;
         setOpening(item.content_id);
         setError("");
         try {
             setPack(await getArticleReadingPlan(item.content_id));
+            setPick(null);
             setSelectedIds([]);
             setView("reading");
         } catch (error) {
@@ -78,9 +89,9 @@ export default function Home() {
 
     if (view === "home") {
         return (
-            <ReadingDesk time={time} onTime={setTime} mode={mode} onMode={setMode} topic={topic}
+            <ReadingDesk time={time} onTime={setTime} topic={topic}
                 onTopic={setTopic} format={type} onFormat={setType} onStart={startSession}
-                onRead={openSavedRead} error={error} opening={opening} />
+                onPick={startPick} onRead={openSavedRead} error={error} opening={opening} />
         );
     }
 
@@ -91,10 +102,38 @@ export default function Home() {
                 items={pack.items}
                 resumePositions={pack.resume_positions}
                 onEndSession={returnToDesk}
+                nextSection={pick?.next_heading ?? undefined}
+                onFinishSession={pick ? () => { setView("complete"); window.scrollTo(0, 0); } : undefined}
                 onRequestRound2={selectedIds.length && time ? async () => {
                     setPack(await createManualSession({ content_ids: selectedIds, time_budget: time }));
                 } : undefined}
             />
+        );
+    }
+
+    if (view === "complete" && pick) {
+        const article = pick.plan.items[0];
+        return (
+            <main className="reading-desk">
+                <div className="desk-wrap">
+                    <DeskHeader />
+                    <div className="desk-session-body desk-session-outcome">
+                        <section className="desk-plan desk-plan-result desk-bookmark" aria-labelledby="read-outcome">
+                            <h1 id="read-outcome" tabIndex={-1} ref={(heading) => { heading?.focus({ preventScroll: true }); }}>
+                                {pick.next_heading ? "A good place to stop." : "Finished."}
+                            </h1>
+                            <p className="desk-bookmark-title">{article.title}</p>
+                            {pick.next_heading && <p className="text-sm text-muted">Next section · <strong>{pick.next_heading}</strong></p>}
+                            {error && <p className="desk-error" role="alert">{error}</p>}
+                            <div className="desk-pick-actions">
+                                <button className="desk-primary" type="button" onClick={returnToDesk}>Back to the desk</button>
+                                {pick.next_heading && <button className="desk-link" type="button" disabled={!!opening}
+                                    onClick={() => openSavedRead(article)}>{opening ? "Opening…" : "Keep reading"}</button>}
+                            </div>
+                        </section>
+                    </div>
+                </div>
+            </main>
         );
     }
 
@@ -108,7 +147,6 @@ export default function Home() {
                             time_budget: time,
                             topic: topic.trim() || undefined,
                             content_type: type || undefined,
-                            include_reading_route: mode === "guided",
                         }} onBack={returnToDesk} />
                     </div>
                 </div>

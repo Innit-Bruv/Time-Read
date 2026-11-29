@@ -4,7 +4,7 @@ import { useState } from "react";
 import Link from "next/link";
 import Reader from "@/components/Reader";
 import BriefingEdition from "@/components/BriefingEdition";
-import SessionPlan, { type RouteProgress } from "@/components/SessionPlan";
+import SessionPlan, { SessionOutcome, type RouteProgress } from "@/components/SessionPlan";
 import "../reading-desk.css";
 import type { BriefingResponse, RecommendItem, SegmentResponse } from "@/lib/api";
 
@@ -314,13 +314,18 @@ export default function DemoPage() {
                             </aside>
                         </div>
                     </>
+                ) : routeProgress !== "ready" ? (
+                    <div className="desk-session-body">
+                        <SessionOutcome edition={edition} progress={routeProgress} onNewSession={returnToDemo}>
+                            <BriefingEdition edition={edition} sample />
+                        </SessionOutcome>
+                    </div>
                 ) : (
                     <div className="desk-session-body space-y-6">
                         <button className="desk-link text-sm" type="button" onClick={returnToDemo}>← Change time</button>
                         <div className="desk-session-grid">
                             <BriefingEdition edition={edition} sample />
-                            <SessionPlan edition={edition} progress={routeProgress} onRead={() => setView("reading")}
-                                onNewSession={returnToDemo} />
+                            <SessionPlan edition={edition} onRead={() => setView("reading")} />
                         </div>
                     </div>
                 )}

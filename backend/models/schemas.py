@@ -153,6 +153,21 @@ class AutoPackRequest(BaseModel):
     content_type: Optional[str] = None
 
 
+class ReadingPick(BaseModel):
+    plan: RecommendResponse
+    resume: bool
+    opening: str
+    next_heading: str | None = None
+    cover_image: str | None = None
+
+
+class ReadingPicks(BaseModel):
+    picks: list[ReadingPick]
+    shortest_full_minutes: float | None = None
+    rediscovered: ReadingPick | None = None
+    quick_finish: ReadingPick | None = None
+
+
 class BriefingRequest(BaseModel):
     time_budget: Annotated[float, Field(ge=1, le=120, allow_inf_nan=False)]
     topic: Optional[str] = Field(default=None, max_length=200)
