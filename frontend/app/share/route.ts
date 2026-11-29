@@ -1,5 +1,4 @@
-import { auth } from "@/lib/auth";
-import { isOwner } from "@/lib/auth.config";
+import { hasOwnerAccess } from "@/lib/owner-access";
 import { forwardBackend } from "@/lib/backend";
 
 export async function POST(request: Request) {
@@ -10,13 +9,13 @@ export async function POST(request: Request) {
     const title = form?.get("title");
     if (!url) {
         destination.searchParams.set("result", "missing");
-    } else if (!isOwner((await auth())?.user?.email)) {
+    } else if (!hasOwnerAccess(request.headers)) {
         destination.searchParams.set("url", url);
         if (typeof title === "string") destination.searchParams.set("title", title);
     } else {
         const save = new Request(new URL("/api/ingest", request.url), {
             method: "POST",
-            headers: { "Content-Type": "application/json" },
+            headers: { "Content-Type": "application/json", Cookie: request.headers.get("cookie") ?? "" },
             body: JSON.stringify({ url, title: typeof title === "string" ? title : undefined }),
         });
         const result = await forwardBackend(save, "/ingest");

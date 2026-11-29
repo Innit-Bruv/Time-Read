@@ -279,7 +279,7 @@ export default function DemoPage() {
             <div className="desk-wrap">
                 <header className="desk-header">
                     <Link href="/" className="desk-wordmark" aria-label="TimeRead home">Time<span>Read</span></Link>
-                    <nav aria-label="Demo navigation"><Link href="/auth/signin">Sign in <span aria-hidden="true">↗</span></Link></nav>
+                    <nav aria-label="Demo navigation"><Link href="/access">Private library <span aria-hidden="true">↗</span></Link></nav>
                 </header>
                 {view === "home" ? (
                     <>

@@ -1,6 +1,9 @@
 /** @type {import('next').NextConfig} */
 module.exports = {
     reactStrictMode: true,
+    async redirects() {
+        return [{ source: "/auth/:path*", destination: "/", permanent: false }];
+    },
     async headers() {
         return [
             {

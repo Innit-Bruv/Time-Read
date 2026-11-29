@@ -1,12 +1,11 @@
 import { timingSafeEqual } from "node:crypto";
-import { auth } from "@/lib/auth";
-import { isOwner } from "@/lib/auth.config";
+import { hasOwnerAccess } from "@/lib/owner-access";
 
 const backendUrl = (process.env.API_URL || process.env.NEXT_PUBLIC_API_URL || "http://localhost:8000").trim().replace(/\/$/, "");
 const backendSecret = process.env.INTERNAL_API_SECRET?.trim()
     || (process.env.NODE_ENV === "production" ? undefined : "dev-secret-change-me");
 
-export async function canAccess(request: Request, allowCapture = false) {
+function canAccess(request: Request, allowCapture: boolean) {
     const captureToken = process.env.CAPTURE_API_TOKEN?.trim() || process.env.INTERNAL_API_SECRET?.trim();
     if (allowCapture && captureToken) {
         const value = request.headers.get("authorization") || "";
@@ -14,12 +13,12 @@ export async function canAccess(request: Request, allowCapture = false) {
         const supplied = Buffer.from(value);
         if (supplied.length === expected.length && timingSafeEqual(supplied, expected)) return true;
     }
-    return isOwner((await auth())?.user?.email);
+    return hasOwnerAccess(request.headers);
 }
 
 export async function forwardBackend(request: Request, path: string, allowCapture = false) {
-    if (!await canAccess(request, allowCapture)) {
-        return Response.json({ detail: "Sign in to TimeRead or check your capture token." }, { status: 401 });
+    if (!canAccess(request, allowCapture)) {
+        return Response.json({ detail: "Open your private TimeRead link in this browser or check your capture token." }, { status: 401 });
     }
     if (!backendSecret) {
         return Response.json({ detail: "TimeRead backend is not configured." }, { status: 503 });

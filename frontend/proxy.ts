@@ -1,7 +1,9 @@
-import NextAuth from "next-auth";
-import { authConfig } from "@/lib/auth.config";
+import { NextResponse, type NextRequest } from "next/server";
+import { hasOwnerAccess } from "@/lib/owner-access";
 
-const { auth } = NextAuth(authConfig);
-export default auth;
+export function proxy(request: NextRequest) {
+    if (hasOwnerAccess(request.headers)) return NextResponse.next();
+    return NextResponse.redirect(new URL("/demo", request.url));
+}
 
 export const config = { matcher: ["/", "/archive/:path*"] };

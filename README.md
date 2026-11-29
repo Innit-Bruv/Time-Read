@@ -37,15 +37,15 @@ cp .env.example .env.local
 npm run dev
 ```
 
-Set `ALLOWED_EMAIL` to the sole owner's address and generate a random `NEXTAUTH_SECRET`. Set `EMAIL_SERVER_PASSWORD` to a Resend API key and `EMAIL_FROM` to an address on its verified sending domain. Point both services at the same PostgreSQL database and set the same `INTERNAL_API_SECRET`. Use a strong value and `ENV=production` in production.
+Set the same `INTERNAL_API_SECRET` in the frontend and backend, and set the frontend's `API_URL` to the backend origin. Use a strong secret and `ENV=production` in production. The owner opens a private link once per browser to access the library. The link signs an expiration timestamp using HMAC-SHA256 with the internal secret and the message `timeread:link:<expiry>`. The URL is `/access#<expiry>.<base64url-signature>`, with expiry in Unix seconds.
 
-Open [the local demo](http://localhost:3000/demo) to try the time picker and reader with sample content before setting up email. The app works without a Gemini key. Set `GEMINI_API_KEY` to enable semantic ranking for newly indexed reads and assisted natural-language query parsing. Articles indexed with the previous embedding model use local topic ranking.
+Open [the local demo](http://localhost:3000/demo) for sample content. Set `GEMINI_API_KEY` to enable semantic ranking for newly indexed reads and assisted natural-language query parsing.
 
 ## Capture and read
 
 - Save a link from the home page or the library. The library also imports RSS/Atom feeds and accepts PDFs with selectable text. Browser uploads support files up to 4 MB. Public PDF links and direct backend uploads support up to 20 MiB.
 - To install the extension, load `extension/` as an unpacked extension in Chrome or Edge. Set its API URL to the **frontend** origin and its capture token to the frontend's `CAPTURE_API_TOKEN`. Existing installations using `INTERNAL_API_SECRET` still work when a separate capture token is unset.
-- On devices that support installed web share targets, share a link to TimeRead and sign in if prompted. On other devices, paste the link into TimeRead.
+- On devices that support installed web share targets, share a link to TimeRead from a browser with private library access. On other devices, paste the link into TimeRead.
 - The reading desk offers **Brief + read**, **Brief only**, and **Read originals**. Pick a window or open a saved item from the shelf. Use **Save & exit** to pick up where you stopped. Private article reads require a connection.
 
 ## Verify
@@ -56,7 +56,7 @@ npm --prefix frontend run lint
 npm --prefix frontend run build
 ```
 
-The automatic plan is served by `POST /recommend/auto-pack`. `POST /recommend` lists candidates for a custom session. The browser API uses the signed-in owner's session, with capture-token access scoped to URL intake and processing status. FastAPI uses the internal bearer secret for all application endpoints. `GET /health` is public.
+The automatic plan is served by `POST /recommend/auto-pack`. `POST /recommend` lists candidates for a custom session. The browser API uses a browser with private library access, with capture-token access scoped to URL intake and processing status. FastAPI uses the internal bearer secret for all application endpoints. `GET /health` is public.
 
 
 ## Guided reading sessions
