@@ -1,532 +1,253 @@
-"""Recommendation engine — generates time-fitted reading packs.
-
-Priority ordering:
-1. Topic-similar (vector similarity search) — when topic given
-2. Unfinished segments (in-progress articles)
-3. Content type match
-4. Oldest unread
-"""
-import uuid
+"""Build time-fitted reading plans at whole-paragraph boundaries."""
 import logging
-from typing import Optional
-from sqlalchemy.orm import Session
-from sqlalchemy import func, and_
+import re
+import uuid
+from dataclasses import dataclass
+from decimal import Decimal
 
-from models.content import Content, Segment, ReadingSession
-from services.embedder import generate_embedding
-from services.text_utils import split_paragraphs
+from sqlalchemy import case, func
+from sqlalchemy.orm import load_only, Session
+
+from models.content import Content, ReadingSession, Segment
+from services.embedder import EMBEDDING_MODEL, generate_embedding
+from services.text_utils import DISPLAY_WPM, count_words, split_paragraphs
 
 logger = logging.getLogger(__name__)
+MAX_CHUNK_MINUTES = 10
 
-MAX_CHUNK_MINUTES = 10  # hard cap per reading item — never show more than this at once
+
+@dataclass
+class Article:
+    content: Content
+    segments: list[tuple[Segment, int]]
+    remaining: list[tuple[Segment, int]]
+
+    @property
+    def in_progress(self) -> bool:
+        return len(self.remaining) < len(self.segments) or self.remaining[0][1] > 0
 
 
-def _get_ordered_candidates(
-    db: Session,
-    time_budget: float,
-    topic: Optional[str] = None,
-    content_type: Optional[str] = None,
-) -> list[dict]:
-    """Return all unread, unfinished articles ordered by priority with article_total_time populated.
-
-    Priority: topic-similar → unfinished → content-type → oldest unread.
-    One entry per content_id (deduped). estimated_time reflects remaining reading time.
-    Does NOT apply chunk-capping — callers do that themselves.
-    """
-    items: list[dict] = []
-    completed_ids = _get_completed_segment_ids(db)
-    finished_content_ids = _get_finished_content_ids(db)
-    para_offset_map = _get_paragraph_offset_map(db)
-    seg_count_cache: dict = {}
-
-    # 1. Topic-similar segments (vector similarity) — highest priority when topic given
-    if topic:
-        similar = _get_topic_similar_segments(
-            db, topic, content_type, set(), completed_ids, finished_content_ids, seg_count_cache
+def reading_progress(db: Session):
+    """One row per segment, retaining the furthest confirmed position."""
+    return (
+        db.query(
+            ReadingSession.segment_id.label("segment_id"),
+            func.max(case((ReadingSession.completed.is_(True), 1), else_=0)).label("completed"),
+            func.max(ReadingSession.paragraph_end).label("paragraph_end"),
         )
-        items.extend(similar)
-
-    # 2. Unfinished segments (in-progress articles)
-    used_segment_ids = {item["segment_id"] for item in items}
-    unfinished = _get_unfinished_segments(db, completed_ids, finished_content_ids, para_offset_map, DISPLAY_WPM)
-    items.extend([u for u in unfinished if u["segment_id"] not in used_segment_ids])
-
-    # 3. Content type filtered
-    if content_type:
-        used_segment_ids = {item["segment_id"] for item in items}
-        typed = _get_typed_segments(
-            db, content_type, used_segment_ids, completed_ids, finished_content_ids, seg_count_cache
-        )
-        if topic:
-            typed = _keyword_sort(typed, topic)
-        items.extend(typed)
-
-    # 4. All remaining unread articles (oldest first, keyword-sorted if topic given)
-    used_segment_ids = {item["segment_id"] for item in items}
-    oldest = _get_oldest_unread_segments(
-        db, used_segment_ids, completed_ids, finished_content_ids, seg_count_cache
-    )
-    if topic:
-        oldest = _keyword_sort(oldest, topic)
-    items.extend(oldest)
-
-    # Dedup: one article per content_id, keeping first (highest-priority) occurrence.
-    seen_content_ids: set = set()
-    deduped = []
-    for item in items:
-        if item["content_id"] not in seen_content_ids:
-            seen_content_ids.add(item["content_id"])
-            deduped.append(item)
-    items = deduped
-
-    # Populate article_total_time — ground-truth full-article time at 200 WPM.
-    content_ids_in_pack = [uuid.UUID(item["content_id"]) for item in items]
-    if content_ids_in_pack:
-        word_sum_rows = (
-            db.query(Segment.content_id, func.sum(Segment.word_count))
-            .filter(Segment.content_id.in_(content_ids_in_pack))
-            .group_by(Segment.content_id)
-            .all()
-        )
-        word_sum_map = {row[0]: int(row[1] or 0) for row in word_sum_rows}
-        for item in items:
-            total_words = word_sum_map.get(uuid.UUID(item["content_id"]), 0)
-            item["article_total_time"] = round(total_words / DISPLAY_WPM, 1) if total_words else item["estimated_time"]
-
-    return items
-
-
-def generate_pack(
-    db: Session,
-    time_budget: float,
-    topic: Optional[str] = None,
-    content_type: Optional[str] = None,
-) -> dict:
-    """Return ALL unread, unfinished articles ordered by priority.
-
-    The selection pane shows every available article — the AI orders them
-    (topic-similar → unfinished → content-type → oldest when topic given, else unfinished → content-type → oldest) but never filters
-    by time budget. The user picks which articles to read; the time budget
-    determines chunk size when reading, not what's visible.
-
-    Returns:
-        dict with session_id, total_estimated_time, items[]
-    """
-    items = _get_ordered_candidates(db, time_budget, topic, content_type)
-
-    # Cap each item's chunk to min(time_budget, MAX_CHUNK_MINUTES).
-    chunk_cap = min(time_budget, MAX_CHUNK_MINUTES)
-    for i, item in enumerate(items):
-        if item["estimated_time"] > chunk_cap:
-            seg = db.query(Segment).filter(Segment.id == item["segment_id"]).first()
-            if seg:
-                start = item.get("paragraph_start", 0) or 0
-                partial = _partial_slice(seg, chunk_cap, DISPLAY_WPM, start)
-                if partial:
-                    items[i] = {
-                        **item,
-                        "estimated_time": partial["estimated_time"],
-                        "paragraph_end": partial["paragraph_end"],
-                    }
-
-    total_time = sum(item["estimated_time"] for item in items)
-
-    return {
-        "session_id": str(uuid.uuid4()),
-        "total_estimated_time": round(total_time, 1),
-        "items": items,
-    }
-
-
-def auto_pack(
-    db: Session,
-    time_budget: float,
-    topic: Optional[str] = None,
-    content_type: Optional[str] = None,
-) -> dict:
-    """Greedily fill a reading pack to exactly fit the time budget.
-
-    No user selection required — picks highest-priority articles and slices
-    the last one to fit. Returns the same shape as generate_pack().
-    """
-    candidates = _get_ordered_candidates(db, time_budget, topic, content_type)
-
-    selected: list[dict] = []
-    remaining = time_budget
-
-    for candidate in candidates:
-        if remaining <= 0:
-            break
-        item_time = candidate["estimated_time"]
-        if item_time <= remaining:
-            selected.append(candidate)
-            remaining = round(remaining - item_time, 2)
-        else:
-            # Slice to fit remaining budget — minimum 1 minute to be worth showing
-            if remaining >= 1.0:
-                seg = db.query(Segment).filter(Segment.id == candidate["segment_id"]).first()
-                if seg:
-                    start = candidate.get("paragraph_start", 0) or 0
-                    partial = _partial_slice(seg, remaining, DISPLAY_WPM, start)
-                    if partial:
-                        selected.append({
-                            **candidate,
-                            "estimated_time": partial["estimated_time"],
-                            "paragraph_end": partial["paragraph_end"],
-                        })
-            break
-
-    total_time = round(sum(item["estimated_time"] for item in selected), 1)
-
-    return {
-        "session_id": str(uuid.uuid4()),
-        "total_estimated_time": total_time,
-        "items": selected,
-    }
-
-
-# ─────────────────────────────────────────────
-# HELPERS
-# ─────────────────────────────────────────────
-
-def _get_completed_segment_ids(db: Session) -> set:
-    """Get set of segment IDs that have been completed. Called once per pack."""
-    completed = (
-        db.query(ReadingSession.segment_id)
-        .filter(ReadingSession.completed == True)
-        .distinct()
-        .all()
-    )
-    return {row[0] for row in completed}
-
-
-def _get_finished_content_ids(db: Session) -> set:
-    """Get set of content IDs marked finished by the user. Called once per pack."""
-    finished = (
-        db.query(Content.id)
-        .filter(Content.is_finished == True)
-        .all()
-    )
-    return {row[0] for row in finished}
-
-
-def _get_paragraph_offset_map(db: Session) -> dict:
-    """Return {segment_id: paragraph_end} for the most recent incomplete session per segment.
-
-    Uses DISTINCT ON (segment_id) ordered by started_at DESC so only one query
-    is needed for all unfinished segments.
-    """
-    from sqlalchemy import text
-    rows = db.execute(
-        text(
-            """
-            SELECT DISTINCT ON (segment_id) segment_id, paragraph_end
-            FROM reading_sessions
-            WHERE completed = false
-            ORDER BY segment_id, started_at DESC
-            """
-        )
-    ).fetchall()
-    return {row[0]: (row[1] or 0) for row in rows}
-
-
-def _get_segment_count(db: Session, content_id, cache: dict) -> int:
-    """Return total segment count for a content item, using cache to avoid N+1."""
-    if content_id not in cache:
-        cache[content_id] = (
-            db.query(func.count(Segment.id))
-            .filter(Segment.content_id == content_id)
-            .scalar() or 0
-        )
-    return cache[content_id]
-
-
-def _remaining_segment_time(segment: Segment, paragraph_start: int, reading_speed: int) -> float:
-    """Compute estimated reading time for paragraphs from paragraph_start to end.
-
-    Always counts actual words from text — never uses the stored estimated_time
-    which may be stale or computed with incorrect reading speed.
-    Uses 200 WPM consistently to match all display-time calculations.
-    """
-    paragraphs = split_paragraphs(segment.text)
-    remaining = paragraphs[paragraph_start:]
-    if not remaining:
-        return 0.0
-    words = sum(len(p.split()) for p in remaining)
-    return round(words / 200, 1)
-
-
-DISPLAY_WPM = 200  # all display times use 200 WPM — chunk sizing must match
-
-
-def _partial_slice(
-    segment: Segment,
-    remaining_time: float,
-    reading_speed: int,
-    start_para: int = 0,
-) -> Optional[dict]:
-    """Slice a segment's paragraphs to fit within remaining_time minutes.
-
-    Uses 200 WPM consistently (matching display-time calculations) regardless
-    of the user's tracked reading speed. This prevents inflated reading speeds
-    from making chunks larger than the requested time budget.
-
-    Always returns at least 1 paragraph (the minimum guarantee — even if
-    that single paragraph exceeds the budget, we never leave the user with
-    an empty pack).
-
-    Returns dict: {estimated_time, paragraph_start, paragraph_end (exclusive)}
-    or None if the segment has no usable text.
-    """
-    paragraphs = split_paragraphs(segment.text)
-    if not paragraphs or start_para >= len(paragraphs):
-        return None
-
-    word_budget = remaining_time * DISPLAY_WPM  # e.g. 5 min × 200 = 1000 words
-
-    selected_end = start_para
-    words = 0
-    for i in range(start_para, len(paragraphs)):
-        para_words = len(paragraphs[i].split())
-        if words > 0 and words + para_words > word_budget:
-            break  # adding this paragraph would exceed budget
-        words += para_words
-        selected_end = i + 1
-
-    # Minimum guarantee: always include at least 1 paragraph
-    if selected_end == start_para:
-        selected_end = start_para + 1
-        words = len(paragraphs[start_para].split())
-
-    paragraph_end = selected_end if selected_end < len(paragraphs) else None
-    est_time = round(words / DISPLAY_WPM, 1)
-
-    return {
-        "estimated_time": est_time,
-        "paragraph_start": start_para,
-        "paragraph_end": paragraph_end,
-    }
-
-
-def _get_unfinished_segments(
-    db: Session,
-    completed_ids: set,
-    finished_content_ids: set,
-    para_offset_map: dict,
-    reading_speed: int,
-) -> list[dict]:
-    """Get segments that have been started but not completed.
-
-    Uses para_offset_map to resume from the correct paragraph and
-    recomputes estimated_time for only the remaining paragraphs.
-    """
-    started_subquery = (
-        db.query(ReadingSession.segment_id)
-        .filter(ReadingSession.completed == False)
-        .distinct()
+        .group_by(ReadingSession.segment_id)
         .subquery()
     )
 
-    segments = (
-        db.query(Segment, Content)
-        .join(Content, Segment.content_id == Content.id)
-        .filter(Segment.id.in_(started_subquery))
-        .filter(~Segment.id.in_(completed_ids))
-        .filter(Content.status == "ready")
-        .filter(Content.is_finished == False)
-        .filter(Content.is_deleted == False)
-        .order_by(Content.created_at.asc())
-        .all()
-    )
 
-    # Bulk-precompute segment counts for all content in this result.
-    content_ids = list({content.id for _, content in segments})
-    cache: dict = {}
-    if content_ids:
-        rows = (
-            db.query(Segment.content_id, func.count(Segment.id))
-            .filter(Segment.content_id.in_(content_ids))
-            .group_by(Segment.content_id)
-            .all()
-        )
-        cache = dict(rows)
-
-    result = []
-    for seg, content in segments:
-        paragraph_start = para_offset_map.get(seg.id, 0)
-        est_time = _remaining_segment_time(seg, paragraph_start, reading_speed)
-        item = _segment_to_item(seg, content, cache, paragraph_start=paragraph_start)
-        item["estimated_time"] = est_time
-        result.append(item)
-    return result
-
-
-def _get_topic_similar_segments(
-    db: Session,
-    topic: str,
-    content_type: Optional[str],
-    exclude_ids: set,
-    completed_ids: set,
-    finished_content_ids: set,
-    seg_count_cache: dict,
-) -> list[dict]:
-    """Get segments from content similar to the topic via vector similarity."""
-    try:
-        topic_embedding = generate_embedding(topic)
-    except Exception as e:
-        logger.warning(f"Could not generate topic embedding: {e}")
-        return []
-
-    exclude_all = exclude_ids | completed_ids
-
+def _articles(db: Session, content_ids: list[uuid.UUID] | None = None) -> dict[uuid.UUID, Article]:
+    progress = reading_progress(db)
     query = (
-        db.query(Content)
-        .filter(Content.status == "ready")
-        .filter(Content.is_finished == False)
-        .filter(Content.is_deleted == False)
-        .filter(Content.embedding.isnot(None))
+        db.query(Content, Segment, progress.c.completed, progress.c.paragraph_end)
+        .join(Segment, Segment.content_id == Content.id)
+        .outerjoin(progress, progress.c.segment_id == Segment.id)
+        .filter(Content.status == "ready", Content.is_deleted.is_(False))
+        .options(load_only(Content.title, Content.source, Content.author, Content.content_type, Content.is_finished))
+        .order_by(Content.created_at, Content.id, Segment.segment_index)
     )
-    if content_type:
-        query = query.filter(Content.content_type == content_type)
+    if content_ids is None:
+        query = query.filter(Content.is_finished.is_(False))
+    else:
+        query = query.filter(Content.id.in_(content_ids))
 
-    query = query.order_by(Content.embedding.cosine_distance(topic_embedding)).limit(20)
+    articles: dict[uuid.UUID, Article] = {}
+    for content, segment, completed, paragraph_end in query:
+        article = articles.get(content.id)
+        if article is None:
+            article = articles[content.id] = Article(content, [], [])
+        article.segments.append((segment, 0))
+        if not completed:
+            offset = max(0, paragraph_end or 0)
+            if offset < len(split_paragraphs(segment.text)):
+                article.remaining.append((segment, offset))
+    return articles
 
-    results = []
-    for content in query.all():
-        segments = (
-            db.query(Segment)
-            .filter(Segment.content_id == content.id)
-            .order_by(Segment.segment_index)
-            .all()
+
+def unread_articles(db: Session, content_type: str | None = None) -> list[Article]:
+    return [
+        article for article in _articles(db).values()
+        if article.remaining and (not content_type or article.content.content_type == content_type)
+    ]
+
+
+def _ordered_articles(db: Session, topic: str | None, content_type: str | None) -> list[Article]:
+    articles = unread_articles(db, content_type)
+    topic_words = set(re.findall(r"\w+", (topic or "").casefold()))
+    semantic_rank = {}
+    if topic_words and articles:
+        ids = [article.content.id for article in articles]
+        embedded = db.query(Content.id).filter(
+            Content.id.in_(ids), Content.embedding_model == EMBEDDING_MODEL, Content.embedding.isnot(None)
         )
-        # Populate cache for this content
-        seg_count_cache[content.id] = len(segments)
-        for seg in segments:
-            if seg.id not in exclude_all:
-                results.append(_segment_to_item(seg, content, seg_count_cache))
+        if embedded.first():
+            try:
+                embedding = generate_embedding(topic, search_query=True)
+            except Exception:
+                logger.warning("Topic embedding unavailable, using keyword ranking", exc_info=True)
+            else:
+                semantic_rank = {
+                    content_id: rank
+                    for rank, (content_id,) in enumerate(
+                        embedded.order_by(Content.embedding.cosine_distance(embedding), Content.id).limit(20)
+                    )
+                }
 
-    return results
+    def priority(article: Article) -> tuple:
+        content = article.content
+        label = f"{content.title} {content.source or ''}".casefold()
+        matches = len(topic_words.intersection(re.findall(r"\w+", label)))
+        return -matches, semantic_rank.get(content.id, 20), not article.in_progress
 
-
-def _get_typed_segments(
-    db: Session,
-    content_type: str,
-    exclude_ids: set,
-    completed_ids: set,
-    finished_content_ids: set,
-    seg_count_cache: dict,
-) -> list[dict]:
-    """Get unread segments of a specific content type."""
-    exclude_all = exclude_ids | completed_ids
-
-    segments = (
-        db.query(Segment, Content)
-        .join(Content, Segment.content_id == Content.id)
-        .filter(Content.status == "ready")
-        .filter(Content.is_finished == False)
-        .filter(Content.is_deleted == False)
-        .filter(Content.content_type == content_type)
-        .order_by(Content.created_at.desc(), Segment.segment_index)
-        .all()
-    )
-
-    _bulk_populate_cache(db, segments, seg_count_cache)
-
-    return [
-        _segment_to_item(seg, content, seg_count_cache)
-        for seg, content in segments
-        if seg.id not in exclude_all
-    ]
+    return sorted(articles, key=priority)
 
 
-def _get_oldest_unread_segments(
-    db: Session,
-    exclude_ids: set,
-    completed_ids: set,
-    finished_content_ids: set,
-    seg_count_cache: dict,
-) -> list[dict]:
-    """Get oldest unread segments."""
-    exclude_all = exclude_ids | completed_ids
-
-    segments = (
-        db.query(Segment, Content)
-        .join(Content, Segment.content_id == Content.id)
-        .filter(Content.status == "ready")
-        .filter(Content.is_finished == False)
-        .filter(Content.is_deleted == False)
-        .order_by(Content.created_at.asc(), Segment.segment_index)
-        .all()
-    )
-
-    _bulk_populate_cache(db, segments, seg_count_cache)
-
-    return [
-        _segment_to_item(seg, content, seg_count_cache)
-        for seg, content in segments
-        if seg.id not in exclude_all
-    ]
+def _chunk(segment: Segment, start: int, word_budget: int) -> tuple[int, int] | None:
+    words = 0
+    end = start
+    for paragraph in split_paragraphs(segment.text)[start:]:
+        paragraph_words = count_words(paragraph)
+        if words + paragraph_words > word_budget:
+            break
+        words += paragraph_words
+        end += 1
+    return (end, words) if words else None
 
 
-
-def _keyword_sort(items: list[dict], topic: str) -> list[dict]:
-    """Sort recommendation items so title/source keyword matches surface first.
-
-    Scores each item by how many topic words appear in its title or source.
-    Preserves original order within equal-score groups (stable sort).
-    Used as a lightweight fallback/supplement when vector search is unavailable
-    or when topic filtering should apply across non-embedding tiers.
-    """
-    topic_words = [w.lower() for w in topic.split() if len(w) > 2]
-    if not topic_words:
-        return items
-
-    def score(item: dict) -> int:
-        haystack = f"{item.get('title', '')} {item.get('source', '')}".lower()
-        return sum(1 for w in topic_words if w in haystack)
-
-    return sorted(items, key=score, reverse=True)
-
-
-def _bulk_populate_cache(db: Session, segments: list, cache: dict) -> None:
-    """Precompute segment counts for all content IDs not already in cache."""
-    missing_ids = list(
-        {content.id for _, content in segments if content.id not in cache}
-    )
-    if not missing_ids:
-        return
-    rows = (
-        db.query(Segment.content_id, func.count(Segment.id))
-        .filter(Segment.content_id.in_(missing_ids))
-        .group_by(Segment.content_id)
-        .all()
-    )
-    cache.update(dict(rows))
-
-
-def _segment_to_item(
-    segment: Segment,
-    content: Content,
-    seg_count_cache: dict,
-    paragraph_start: int = 0,
-    paragraph_end: Optional[int] = None,
-) -> dict:
-    """Convert a Segment + Content to a recommendation item dict."""
-    total_segments = seg_count_cache.get(content.id, 0)
-    # Compute from word count at 200 WPM — more reliable than stored estimated_time
-    estimated_time = round((segment.word_count or 0) / 200, 1)
+def _item(article: Article, segment: Segment, start: int, end: int, words: int) -> dict:
+    content = article.content
     return {
-        "content_id": str(content.id),
-        "segment_id": str(segment.id),
+        "content_id": content.id,
+        "segment_id": segment.id,
         "title": content.title,
         "source": content.source,
         "author": content.author,
         "content_type": content.content_type,
-        "estimated_time": estimated_time,
-        "article_total_time": estimated_time,  # overwritten by bulk word-count sum after dedup
+        "estimated_time": words / DISPLAY_WPM,
+        "article_total_time": round(sum(seg.word_count for seg, _ in article.segments) / DISPLAY_WPM, 2),
         "segment_index": segment.segment_index,
-        "total_segments": total_segments,
-        "is_continuation": segment.segment_index > 0,
-        "paragraph_start": paragraph_start,
-        "paragraph_end": paragraph_end,
+        "total_segments": len(article.segments),
+        "is_continuation": segment.segment_index > 0 or start > 0,
+        "paragraph_start": start,
+        "paragraph_end": end if end < len(split_paragraphs(segment.text)) else None,
     }
+
+
+def _pack(items: list[dict]) -> dict:
+    return {
+        "session_id": uuid.uuid4(),
+        "total_estimated_time": round(sum(item["estimated_time"] for item in items), 3),
+        "items": items,
+    }
+
+
+def generate_pack(db: Session, time_budget: float, topic: str | None = None, content_type: str | None = None) -> dict:
+    """List one candidate per article for the custom pack picker."""
+    items = []
+    cap = int(Decimal(str(min(time_budget, MAX_CHUNK_MINUTES))) * DISPLAY_WPM)
+    for article in _ordered_articles(db, topic, content_type):
+        segment, start = article.remaining[0]
+        chunk = _chunk(segment, start, cap)
+        if chunk is None:
+            # Keep oversized articles visible in the picker. The actual session
+            # skips them when their next paragraph cannot fit.
+            end, words = start + 1, count_words(split_paragraphs(segment.text)[start])
+        else:
+            end, words = chunk
+        items.append(_item(article, segment, start, end, words))
+    return _pack(items)
+
+
+def _fit_article(article: Article, word_budget: int) -> tuple[list[dict], int]:
+    items = []
+    words_left = word_budget
+    for segment, start in article.remaining:
+        chunk = _chunk(segment, start, words_left)
+        if not chunk:
+            break
+        end, words = chunk
+        item = _item(article, segment, start, end, words)
+        items.append(item)
+        words_left -= words
+        if item["paragraph_end"] is not None or not words_left:
+            break
+    return items, word_budget - words_left
+
+
+def auto_pack(db: Session, time_budget: float, topic: str | None = None, content_type: str | None = None) -> dict:
+    """Fill the available time without exceeding it or skipping ahead in an article."""
+    items = []
+    words_left = int(Decimal(str(time_budget)) * DISPLAY_WPM)
+    for article in _ordered_articles(db, topic, content_type):
+        excerpts, words = _fit_article(article, words_left)
+        items.extend(excerpts)
+        words_left -= words
+        if not words_left:
+            break
+    return _pack(items)
+
+
+def reading_route(db: Session, source_ids: list[uuid.UUID], words_left: int) -> dict:
+    """Use up to two cited articles, in briefing order, from their unread positions."""
+    items = []
+    if words_left <= 0:
+        return _pack(items)
+    articles = _articles(db, source_ids)
+    picked = 0
+    for content_id in dict.fromkeys(source_ids):
+        article = articles.get(content_id)
+        if not article or not article.remaining or article.content.is_finished:
+            continue
+        excerpts, words = _fit_article(article, words_left)
+        if not excerpts:
+            continue
+        items.extend(excerpts)
+        words_left -= words
+        picked += 1
+        if not words_left or picked == 2:
+            break
+    return _pack(items)
+
+
+def manual_pack(db: Session, content_ids: list[uuid.UUID], time_budget: float) -> dict:
+    """Give each available selection a share of the session time."""
+    articles = _articles(db, content_ids)
+    selections = [
+        article for content_id in dict.fromkeys(content_ids)
+        if (article := articles.get(content_id)) and article.remaining and not article.content.is_finished
+    ]
+    items = []
+    words_left = int(Decimal(str(time_budget)) * DISPLAY_WPM)
+    for index, article in enumerate(selections):
+        excerpts, words = _fit_article(article, words_left // (len(selections) - index))
+        items.extend(excerpts)
+        words_left -= words
+    return _pack(items)
+
+
+def article_pack(db: Session, content_id: uuid.UUID, resume: bool, include_context: bool = False) -> dict:
+    """Open a saved article at its furthest position, or reread a finished article."""
+    article = _articles(db, [content_id]).get(content_id)
+    if not article:
+        return _pack([])
+    resuming = resume and not article.content.is_finished and bool(article.remaining)
+    segments = article.remaining if resuming and not include_context else article.segments
+    unread = {segment.id: start for segment, start in article.remaining} if resuming and include_context else {}
+    resume_positions = {}
+    items = []
+    for segment, start in segments:
+        paragraphs = split_paragraphs(segment.text)
+        words = sum(count_words(paragraph) for paragraph in paragraphs[start:])
+        items.append(_item(article, segment, start, len(paragraphs), words))
+        if resuming and include_context:
+            position = unread.get(segment.id, len(paragraphs))
+            if position:
+                resume_positions[segment.id] = position
+    pack = _pack(items)
+    if include_context:
+        pack["resume_positions"] = resume_positions
+    return pack

@@ -1,13 +1,15 @@
 "use client";
 
 import { useState } from "react";
-import TimeSelector from "@/components/TimeSelector";
-import PackTimeline from "@/components/PackTimeline";
+import Link from "next/link";
 import Reader from "@/components/Reader";
-import { RecommendItem, SegmentResponse } from "@/lib/api";
+import BriefingEdition from "@/components/BriefingEdition";
+import SessionPlan, { type RouteProgress } from "@/components/SessionPlan";
+import "../reading-desk.css";
+import type { BriefingResponse, RecommendItem, SegmentResponse } from "@/lib/api";
 
 // ─── Fixture data ────────────────────────────────────────────────────────────
-// Real content, statically embedded. No backend calls needed.
+// Sample content, statically embedded.
 
 const ARTICLE_1_TEXT = `Your reading list is a graveyard.
 
@@ -118,8 +120,8 @@ const DEMO_ARTICLES: DemoArticle[] = [
             content_id: "demo-content-001",
             segment_id: "demo-segment-001",
             title: "Your Reading List Is Not a To-Do List",
-            source: "every.to",
-            author: "Dan Shipper",
+            source: "TimeRead sample",
+            author: null,
             content_type: "substack",
             estimated_time: 5,
             article_total_time: 5,
@@ -133,8 +135,8 @@ const DEMO_ARTICLES: DemoArticle[] = [
             segment_id: "demo-segment-001",
             content_id: "demo-content-001",
             title: "Your Reading List Is Not a To-Do List",
-            author: "Dan Shipper",
-            source: "every.to",
+            author: null,
+            source: "TimeRead sample",
             url: "https://every.to",
             content_type: "substack",
             segment_index: 0,
@@ -151,8 +153,8 @@ const DEMO_ARTICLES: DemoArticle[] = [
             content_id: "demo-content-002",
             segment_id: "demo-segment-002",
             title: "Thread: Why your reading list never shrinks",
-            source: "twitter.com",
-            author: "Shreyas Doshi",
+            source: "TimeRead sample",
+            author: null,
             content_type: "twitter_thread",
             estimated_time: 3,
             article_total_time: 3,
@@ -166,8 +168,8 @@ const DEMO_ARTICLES: DemoArticle[] = [
             segment_id: "demo-segment-002",
             content_id: "demo-content-002",
             title: "Thread: Why your reading list never shrinks",
-            author: "Shreyas Doshi",
-            source: "twitter.com",
+            author: null,
+            source: "TimeRead sample",
             url: "https://twitter.com",
             content_type: "twitter_thread",
             segment_index: 0,
@@ -185,107 +187,142 @@ const SEGMENT_OVERRIDE: Record<string, SegmentResponse> = Object.fromEntries(
     DEMO_ARTICLES.map(({ segment }) => [segment.segment_id, segment])
 );
 
-type View = "home" | "pack" | "reading";
+type View = "home" | "reading" | "briefing";
 
 function getDemoPackForBudget(budget: number): RecommendItem[] {
-    // Greedy fill from fixture articles
+    let remainingWords = budget * 200;
     const selected: RecommendItem[] = [];
-    let remaining = budget;
-    for (const { item } of DEMO_ARTICLES) {
-        if (remaining <= 0) break;
-        if (item.estimated_time <= remaining) {
-            selected.push(item);
-            remaining -= item.estimated_time;
-        } else if (remaining >= 1) {
-            selected.push({ ...item, estimated_time: Math.round(remaining) });
-            break;
+    for (const { item, segment } of DEMO_ARTICLES) {
+        const paragraphs = segment.text.split("\n\n").map((block) => block.trim()).filter(Boolean);
+        let wordCount = 0;
+        let end = 0;
+        for (const paragraph of paragraphs) {
+            const words = paragraph.split(/\s+/).length;
+            if (wordCount + words > remainingWords) break;
+            wordCount += words;
+            end++;
+        }
+        if (wordCount) {
+            selected.push({ ...item, estimated_time: wordCount / 200, paragraph_end: end < paragraphs.length ? end : null });
+            remainingWords -= wordCount;
         }
     }
-    return selected.length > 0 ? selected : DEMO_ARTICLES.map(d => d.item);
+    return selected;
+}
+
+function getDemoBriefing(budget: number): BriefingResponse {
+    const evidence = [
+        [0, "Saving an article takes one second."],
+        [1, "Saving an article takes 1 second. Reading it takes 5–20 minutes."],
+        [0, "The decision cost eats the available time."],
+        [1, "the selection step happens at the worst possible moment."],
+    ].map(([article, quote], index) => {
+        const { segment } = DEMO_ARTICLES[Number(article)];
+        const paragraphs = segment.text.split("\n\n");
+        const paragraphIndex = paragraphs.findIndex((paragraph) => paragraph.includes(String(quote)));
+        return {
+            id: `sample-${index}`, text: paragraphs[paragraphIndex], quote: String(quote), title: segment.title,
+            source: segment.source, content_id: segment.content_id, segment_index: 0, paragraph_index: paragraphIndex,
+        };
+    });
+    const entries = [
+        "Both pieces argue that saved reading piles up because saving costs seconds and reading costs minutes.",
+        "They also identify a second cost. If you spend the first few minutes choosing, deciding what to read can use up the very window you wanted to read in.",
+    ].map((text, index) => {
+        const sources = evidence.slice(index * 2, index * 2 + 2);
+        return {
+            kind: "connection" as const,
+            text,
+            evidence_ids: sources.map((source) => source.id),
+            evidence_quotes: Object.fromEntries(sources.map((source) => [source.id, source.quote])),
+        };
+    });
+    return {
+        mode: "synthesis",
+        synthesis_available: false,
+        time_budget: budget,
+        total_estimated_time: entries.reduce((words, entry) => words + entry.text.split(/\s+/).length, 0) / 200,
+        entries,
+        evidence,
+    };
 }
 
 export default function DemoPage() {
     const [view, setView] = useState<View>("home");
-    const [timeBudget, setTimeBudget] = useState<number | null>(null);
-    const [packItems, setPackItems] = useState<RecommendItem[]>([]);
+    const [timeBudget, setTimeBudget] = useState(5);
+    const [routeProgress, setRouteProgress] = useState<RouteProgress>("ready");
+    const edition = getDemoBriefing(timeBudget);
+    const remaining = Math.floor((timeBudget - edition.total_estimated_time) * 200) / 200;
+    const originals = getDemoPackForBudget(remaining);
+    edition.reading_route = {
+        session_id: "sample-route",
+        total_estimated_time: originals.reduce((sum, item) => sum + item.estimated_time, 0),
+        items: originals,
+    };
 
-    const totalTime = packItems.reduce((s, i) => s + i.estimated_time, 0);
+    function returnToDemo() {
+        setView("home");
+        setRouteProgress("ready");
+        window.scrollTo(0, 0);
+    }
 
     if (view === "reading") {
         return (
-            <Reader
-                key="demo-session"
-                items={packItems}
-                timeBudget={timeBudget ?? 0}
-                segmentOverride={SEGMENT_OVERRIDE}
-                onEndSession={() => { setView("home"); setTimeBudget(null); }}
-            />
+            <Reader items={originals} segmentOverride={SEGMENT_OVERRIDE}
+                onEndSession={() => { setRouteProgress("saved"); setView("briefing"); }}
+                onFinishSession={() => { setRouteProgress("finished"); setView("briefing"); }} />
         );
     }
 
     return (
-        <main className="min-h-screen flex items-center justify-center px-4 relative">
-            {/* Ambient glow */}
-            <div className="absolute inset-0 pointer-events-none">
-                <div className="absolute top-1/3 left-1/2 -translate-x-1/2 w-[500px] h-[500px] bg-accent/5 rounded-full blur-[120px]" />
-            </div>
-
-            <div className="w-full max-w-[700px] space-y-4 md:space-y-6 relative z-10 pt-14">
-                {/* Header */}
-                <header className="absolute top-0 w-full flex items-center justify-between px-6 lg:px-16 py-4 border-b border-accent/10 left-0">
-                    <div className="flex items-center gap-3">
-                        <h2 className="text-accent font-serif italic text-xl tracking-tight">TimeRead</h2>
-                        <span className="text-[9px] uppercase tracking-[0.2em] font-medium px-2 py-0.5 rounded-full border border-accent/30 text-accent/60">
-                            Demo
-                        </span>
-                    </div>
-                    <a
-                        href="https://github.com/Innit-Bruv/Time-Read"
-                        target="_blank"
-                        rel="noopener noreferrer"
-                        className="text-[10px] uppercase tracking-[0.2em] font-medium text-accent/60 hover:text-accent transition-colors"
-                    >
-                        GitHub →
-                    </a>
+        <main className="reading-desk">
+            <div className="desk-wrap">
+                <header className="desk-header">
+                    <Link href="/" className="desk-wordmark" aria-label="TimeRead home">Time<span>Read</span></Link>
+                    <nav aria-label="Demo navigation"><Link href="/auth/signin">Sign in <span aria-hidden="true">↗</span></Link></nav>
                 </header>
-
-                {view === "home" && (
+                {view === "home" ? (
                     <>
-                        <TimeSelector value={timeBudget} onChange={setTimeBudget} />
-
-                        <div className="pt-2 md:pt-4 flex justify-center">
-                            <button
-                                className="group flex items-center justify-center gap-3 w-full max-w-sm px-10 py-5 bg-transparent border-2 border-accent/30 rounded-full text-accent hover:bg-accent hover:text-[#0f0f0f] transition-all duration-500 disabled:opacity-20 disabled:hover:bg-transparent disabled:hover:text-accent"
-                                disabled={!timeBudget}
-                                onClick={() => {
-                                    const items = getDemoPackForBudget(timeBudget!);
-                                    setPackItems(items);
-                                    setView("pack");
-                                }}
-                            >
-                                <span className="uppercase tracking-[0.25em] text-sm md:text-base font-bold">
-                                    Begin Reading
-                                </span>
-                                <span className="text-lg transition-transform group-hover:translate-x-2">→</span>
-                            </button>
+                        <div className="desk-intro">
+                            <h1>Try a reading session.</h1>
+                            <p>Start with a sample briefing, then follow it into the original reads.</p>
                         </div>
-
-                        <p className="text-center text-[10px] text-accent/30 uppercase tracking-widest pt-2">
-                            Demo mode — no sign-in required
-                        </p>
+                        <div className="desk-grid">
+                            <form className="desk-setup"
+                                onSubmit={(event) => { event.preventDefault(); setView("briefing"); window.scrollTo(0, 0); }}>
+                                <fieldset>
+                                    <legend className="desk-label">How much time do you have?</legend>
+                                    <div className="desk-times desk-demo-times">
+                                        {[5, 10, 15].map((minutes) => (
+                                            <label className="desk-choice desk-time" key={minutes}>
+                                                <input type="radio" name="sample-time" checked={minutes === timeBudget}
+                                                    onChange={() => setTimeBudget(minutes)} />
+                                                <span><strong>{minutes}</strong> <small>min</small></span>
+                                            </label>
+                                        ))}
+                                    </div>
+                                </fieldset>
+                                <button className="desk-primary">
+                                    Start sample session <span aria-hidden="true">→</span>
+                                </button>
+                            </form>
+                            <aside className="desk-shelf" aria-labelledby="demo-shelf">
+                                <div className="desk-shelf-heading"><h2 id="demo-shelf">On the sample shelf</h2></div>
+                                <ul className="desk-demo-reads">
+                                    {DEMO_ARTICLES.map(({ item }) => <li key={item.content_id}>{item.title}</li>)}
+                                </ul>
+                            </aside>
+                        </div>
                     </>
-                )}
-
-                {view === "pack" && (
-                    <>
-                        <PackTimeline
-                            items={packItems}
-                            totalMinutes={totalTime}
-                            targetMinutes={timeBudget!}
-                            onStartReading={() => setView("reading")}
-                            onCustomize={() => setView("home")}
-                        />
-                    </>
+                ) : (
+                    <div className="desk-session-body space-y-6">
+                        <button className="desk-link text-sm" type="button" onClick={returnToDemo}>← Change time</button>
+                        <div className="desk-session-grid">
+                            <BriefingEdition edition={edition} sample />
+                            <SessionPlan edition={edition} progress={routeProgress} onRead={() => setView("reading")}
+                                onNewSession={returnToDemo} />
+                        </div>
+                    </div>
                 )}
             </div>
         </main>

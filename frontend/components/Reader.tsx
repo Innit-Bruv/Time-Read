@@ -1,731 +1,540 @@
 "use client";
 
-import { useState, useEffect, useCallback, useRef } from "react";
+import { memo, useEffect, useLayoutEffect, useMemo, useRef, useState, type MouseEvent } from "react";
+import type { ElementContent, Root } from "hast";
 import ReactMarkdown from "react-markdown";
-import type { ComponentPropsWithoutRef } from "react";
-import { RecommendItem, getSegment, getContentSegments, trackReading, markFinished, SegmentResponse } from "@/lib/api";
-import { useChunkMode } from "@/hooks/useChunkMode";
-
-interface SafeImageProps extends ComponentPropsWithoutRef<"img"> {
-    baseUrl?: string;
-}
-
-function SafeImage({ src, baseUrl, alt, ...props }: SafeImageProps) {
-    const [failed, setFailed] = useState(false);
-
-    // Resolve relative URLs against the article's base URL
-    let resolvedSrc = src;
-    if (typeof src === "string" && baseUrl && !src.startsWith("http") && !src.startsWith("data:") && !src.startsWith("//")) {
-        try {
-            resolvedSrc = new URL(src, baseUrl).href;
-        } catch {
-            resolvedSrc = src;
-        }
-    }
-
-    if (failed) {
-        return (
-            <span className="flex items-center justify-center w-full my-8 py-6 border border-dashed border-accent/20 rounded text-accent/30 text-xs uppercase tracking-widest">
-                Image unavailable
-            </span>
-        );
-    }
-
-    return (
-        <img
-            {...props}
-            src={resolvedSrc}
-            alt={alt || ""}
-            loading="lazy"
-            onError={() => setFailed(true)}
-        />
-    );
-}
-
-function getInitials(name: string): string {
-    return name.trim().split(/\s+/).map(w => w[0]).join("").toUpperCase().slice(0, 2);
-}
-
-// Stable color from author name for initials circle
-function authorColor(name: string): string {
-    const colors = ["#6366f1", "#8b5cf6", "#d946ef", "#f43f5e", "#f97316", "#eab308", "#22c55e", "#14b8a6", "#06b6d4", "#3b82f6"];
-    let hash = 0;
-    for (let i = 0; i < name.length; i++) hash = name.charCodeAt(i) + ((hash << 5) - hash);
-    return colors[Math.abs(hash) % colors.length];
-}
-
-interface FaviconAvatarProps {
-    author: string;
-    source: string | null;
-}
-
-function FaviconAvatar({ author, source }: FaviconAvatarProps) {
-    const [faviconFailed, setFaviconFailed] = useState(false);
-    const initials = getInitials(author);
-    const bgColor = authorColor(author);
-
-    if (!source) {
-        // No domain, always show initials
-        return (
-            <div className="w-8 h-8 rounded-full flex items-center justify-center shrink-0 text-xs font-bold text-white" style={{ backgroundColor: bgColor }}>
-                {initials}
-            </div>
-        );
-    }
-
-    const domain = source.replace(/^https?:\/\//, "").split("/")[0];
-    const faviconUrl = `https://www.google.com/s2/favicons?domain=${domain}&sz=64`;
-
-    if (faviconFailed) {
-        return (
-            <div className="w-8 h-8 rounded-full flex items-center justify-center shrink-0 text-xs font-bold text-white" style={{ backgroundColor: bgColor }}>
-                {initials}
-            </div>
-        );
-    }
-
-    return (
-        <img
-            src={faviconUrl}
-            alt={author}
-            className="w-8 h-8 rounded-full object-cover shrink-0 bg-white/5"
-            onError={() => setFaviconFailed(true)}
-        />
-    );
-}
+import remarkGfm from "remark-gfm";
+import { getSegment, trackReading, type RecommendItem, type SegmentResponse } from "@/lib/api";
+import { buildReadingPage, groupReads } from "@/lib/reader-content";
+import { formatReadingTime } from "@/lib/utils";
+import "@/app/reader.css";
 
 interface ReaderProps {
     items: RecommendItem[];
+    resumePositions?: Record<string, number>;
     onEndSession: () => void;
-    chunkMode?: boolean;
-    timeBudget?: number;
+    onFinishSession?: () => void;
     onRequestRound2?: () => Promise<void>;
-    segmentOverride?: Record<string, SegmentResponse>; // demo mode: segmentId → static data, skips API + tracking
+    segmentOverride?: Record<string, SegmentResponse>;
 }
 
-export default function Reader({ items: initialItems, onEndSession, chunkMode = false, timeBudget = 0, onRequestRound2, segmentOverride }: ReaderProps) {
-    const [liveItems, setLiveItems] = useState<RecommendItem[]>(initialItems);
-    const [currentIndex, setCurrentIndex] = useState(0);
-    const [segment, setSegment] = useState<SegmentResponse | null>(null);
-    const [loading, setLoading] = useState(true);
-    const [heroFailed, setHeroFailed] = useState(false);
-    const [startTime, setStartTime] = useState<number>(Date.now());
-    const [wordsRead, setWordsRead] = useState(0);
-    const [showEndCard, setShowEndCard] = useState(false);
-    const [round2Loading, setRound2Loading] = useState(false);
-    const [finishLoading, setFinishLoading] = useState(false);
-    const chunk = useChunkMode(liveItems, timeBudget);
-    const scrollRef = useRef<HTMLDivElement>(null);
-    const rafRef = useRef<number | null>(null);
+type Appearance = { theme: "paper" | "night"; size: number };
 
-    // Effective paragraph bounds — initialized from item, but overrideable for
-    // "Continue Reading →" within the same segment after a partial chunk.
-    const [effectiveStart, setEffectiveStart] = useState<number>(
-        liveItems[0]?.paragraph_start ?? 0
-    );
-    const [effectiveEnd, setEffectiveEnd] = useState<number | null | undefined>(
-        liveItems[0]?.paragraph_end
-    );
+const appearanceCookie = "timeread-reader";
+const defaultAppearance: Appearance = { theme: "paper", size: 20 };
+const checkpoints = new Set(["p", "li", "pre", "tr", "h1", "h2", "h3", "h4", "h5", "h6"]);
+const articleDate = new Intl.DateTimeFormat("en", { dateStyle: "medium", timeZone: "UTC" });
 
-    const currentItem = liveItems[currentIndex];
-    const totalTime = liveItems.reduce((sum, i) => sum + i.estimated_time, 0);
-    const completedTime = liveItems.slice(0, currentIndex).reduce((sum, i) => sum + i.estimated_time, 0);
-    const sessionProgress = totalTime > 0 ? completedTime / totalTime : 0;
-    const timeRemaining = totalTime - completedTime;
+function readAppearance(): Appearance {
+    if (typeof document === "undefined") return defaultAppearance;
+    const value = document.cookie.split("; ").find((entry) => entry.startsWith(`${appearanceCookie}=`));
+    const [theme, size] = value?.slice(appearanceCookie.length + 1).split(".") ?? [];
+    const pixels = Number(size);
+    return {
+        theme: theme === "night" ? "night" : "paper",
+        size: Number.isInteger(pixels) && pixels >= 16 && pixels <= 28 ? pixels : defaultAppearance.size,
+    };
+}
 
-    // Whether the current chunk is a partial slice (not the full segment).
-    const isPartialChunk = effectiveEnd != null;
+function elementText(node: ElementContent): string {
+    if (node.type === "text") return node.value;
+    return node.type === "element" ? node.children.map(elementText).join("") : "";
+}
 
-    // Smart paragraph split: try \n\n first, fall back to \n for text stored
-    // with single-newline separators. Mirrors backend split_paragraphs().
-    const allParagraphs = segment
-        ? (() => {
-            const byDouble = segment.text.split("\n\n").filter((p: string) => p.trim());
-            if (byDouble.length > 1) return byDouble;
-            const bySingle = segment.text.split("\n").filter((p: string) => p.trim());
-            if (bySingle.length > 1) return bySingle;
-            const stripped = segment.text.trim();
-            return stripped ? [stripped] : [];
-          })()
-        : [];
-    const visibleParagraphs = allParagraphs.slice(
-        effectiveStart,
-        effectiveEnd ?? undefined
-    );
-    const visibleWordCount = visibleParagraphs.join(" ").split(/\s+/).filter(Boolean).length;
+function normalizeHeading(text: string): string {
+    return text.normalize("NFKC").trim().replace(/\s+/g, " ").toLowerCase();
+}
 
-    // Remaining time after this chunk (used in partial CTA)
-    const remainingSegmentMinutes = (() => {
-        if (!isPartialChunk || !segment) return 0;
-        const remainingParas = allParagraphs.slice(effectiveEnd ?? 0);
-        const words = remainingParas.join(" ").split(/\s+/).filter(Boolean).length;
-        return Math.ceil(words / 200); // default 200 WPM
-    })();
-
-    // Scroll-based reading progress (Kindle-style)
-    const scrollPercent = segment
-        ? Math.min(Math.floor((wordsRead / Math.max(visibleWordCount, 1)) * 100), 100)
-        : 0;
-
-    // Reset effective paragraph bounds whenever we navigate to a new item.
-    useEffect(() => {
-        setEffectiveStart(currentItem?.paragraph_start ?? 0);
-        setEffectiveEnd(currentItem?.paragraph_end ?? null);
-    }, [currentIndex]); // eslint-disable-line react-hooks/exhaustive-deps
-
-    // Load segment text — use static override in demo mode, otherwise fetch from API
-    const loadSegment = useCallback(async () => {
-        if (!currentItem) return;
-        setLoading(true);
-        setShowEndCard(false);
-        try {
-            const data = segmentOverride?.[currentItem.segment_id]
-                ?? await getSegment(currentItem.content_id, currentItem.segment_id);
-            setSegment(data);
-            setHeroFailed(false);
-            setStartTime(Date.now());
-            setWordsRead(0);
-            scrollRef.current?.scrollTo(0, 0);
-        } catch (err) {
-            console.error("Failed to load segment:", err);
-        } finally {
-            setLoading(false);
+function prepareArticle(title: string) {
+    return (tree: Root) => {
+        const opening = tree.children.findIndex((node) => node.type === "element");
+        const heading = tree.children[opening];
+        if (heading?.type === "element" && heading.tagName === "h1"
+            && normalizeHeading(elementText(heading)) === normalizeHeading(title)) {
+            tree.children.splice(opening, 1);
         }
-    }, [currentItem, segmentOverride]);
-
-    useEffect(() => {
-        loadSegment();
-    }, [loadSegment]);
-
-    // Track reading on scroll — throttled via requestAnimationFrame to avoid
-    // 30-60 state updates per second on mobile Safari.
-    useEffect(() => {
-        const handleScroll = () => {
-            if (!scrollRef.current || !segment) return;
-            if (rafRef.current) return; // already scheduled, skip
-
-            rafRef.current = requestAnimationFrame(() => {
-                rafRef.current = null;
-                if (!scrollRef.current) return;
-                const { scrollTop, scrollHeight, clientHeight } = scrollRef.current;
-                const pct = scrollTop / (scrollHeight - clientHeight);
-                const newWordsRead = Math.floor(pct * visibleWordCount);
-                setWordsRead(newWordsRead);
-
-                if (pct > 0.88 && !showEndCard) {
-                    setShowEndCard(true);
+        for (const child of tree.children) {
+            if (child.type === "element" && child.position) {
+                child.properties.dataReadingLine = child.position.end.line;
+                for (const item of child.children) {
+                    if (item.type === "element" && item.position && checkpoints.has(item.tagName)) {
+                        item.properties.dataReadingLine = item.position.end.line;
+                    }
                 }
-            });
-        };
-
-        const el = scrollRef.current;
-        el?.addEventListener("scroll", handleScroll, { passive: true });
-        return () => {
-            el?.removeEventListener("scroll", handleScroll);
-            if (rafRef.current) {
-                cancelAnimationFrame(rafRef.current);
-                rafRef.current = null;
             }
-        };
-    }, [segment, showEndCard, visibleWordCount]);
-
-    const handleTrack = async (completed: boolean) => {
-        if (!currentItem || segmentOverride) return; // skip tracking in demo mode
-        const timeSpent = (Date.now() - startTime) / 1000;
-        // Partial chunks never mark the segment as completed — record where we stopped.
-        try {
-            await trackReading({
-                segment_id: currentItem.segment_id,
-                time_spent: timeSpent,
-                words_read: wordsRead,
-                completed: completed && !isPartialChunk,
-                paragraph_end: isPartialChunk ? (effectiveEnd ?? null) : undefined,
-            });
-        } catch (err) {
-            console.error("Failed to track reading:", err);
         }
     };
+}
 
-    const handleNext = async () => {
-        await handleTrack(true);
-        if (currentIndex < liveItems.length - 1) {
-            setCurrentIndex(currentIndex + 1);
-        } else {
-            onEndSession();
-        }
-    };
+function webUrl(value: string, base?: string): string | undefined {
+    try {
+        const url = new URL(value, base);
+        if (url.protocol === "http:" || url.protocol === "https:") return url.href;
+    } catch { /* Uploaded documents use a non-web source identifier. */ }
+    return undefined;
+}
 
-    const handleEndSession = async () => {
-        await handleTrack(false);
-        onEndSession();
-    };
+const ReaderMarkdown = memo(function ReaderMarkdown({ markdown, source, title }: { markdown: string; source: string; title: string }) {
+    return (
+        <ReactMarkdown
+            remarkPlugins={[remarkGfm]}
+            rehypePlugins={[[prepareArticle, title]]}
+            urlTransform={(value, key) => {
+                if (key === "href" && (value.startsWith("#") || value.startsWith("mailto:"))) return value;
+                return webUrl(value, source) ?? "";
+            }}
+            components={{
+                a: ({ href, children, id, ...props }) => {
+                    const fragment = href?.startsWith("#");
+                    return <a href={href || undefined} id={id} aria-label={props["aria-label"]} aria-describedby={props["aria-describedby"]}
+                        target={fragment ? undefined : "_blank"} rel={fragment ? undefined : "noreferrer"}>{children}</a>;
+                },
+                img: ({ src, alt, title }) => src ? (
+                    // eslint-disable-next-line @next/next/no-img-element -- Publisher images use arbitrary hosts.
+                    <img src={src} alt={alt ?? ""} title={title} loading="lazy" decoding="async" referrerPolicy="no-referrer" />
+                ) : null,
+                table: ({ children, node }) => (
+                    <div className="reader-table" role="region" aria-label="Article table" tabIndex={0}
+                        data-reading-line={node?.position?.end.line}>
+                        <table>{children}</table>
+                    </div>
+                ),
+            }}
+        >{markdown}</ReactMarkdown>
+    );
+});
 
-    // "Continue Reading →" from the partial CTA — show the rest of this segment.
-    const handleContinuePartial = async () => {
-        await handleTrack(false); // chunk done, not full segment
-        const nextStart = effectiveEnd ?? 0;
-        setEffectiveStart(nextStart);
-        setEffectiveEnd(null);  // now reading to end of segment
-        setStartTime(Date.now());
-        setWordsRead(0);
-        setShowEndCard(false);
-        scrollRef.current?.scrollTo(0, 0);
-    };
+function ReadingSettings({ appearance, onChange }: { appearance: Appearance; onChange: (value: Appearance) => void }) {
+    return (
+        <details className="reader-settings">
+            <summary aria-label="Reading settings">Aa</summary>
+            <div className="reader-settings-panel">
+                <fieldset>
+                    <legend>Appearance</legend>
+                    <div className="reader-settings-group">
+                        {(["paper", "night"] as const).map((theme) => (
+                            <button type="button" key={theme} aria-pressed={appearance.theme === theme}
+                                onClick={() => onChange({ ...appearance, theme })}>
+                                {theme === "paper" ? "Paper" : "Night"}
+                            </button>
+                        ))}
+                    </div>
+                </fieldset>
+                <fieldset>
+                    <legend>Text size</legend>
+                    <div className="reader-settings-group">
+                        <button type="button" aria-label="Decrease text size" disabled={appearance.size <= 16}
+                            onClick={() => onChange({ ...appearance, size: appearance.size - 2 })}>A−</button>
+                        <output aria-label="Current text size">{appearance.size} px</output>
+                        <button type="button" aria-label="Increase text size" disabled={appearance.size >= 28}
+                            onClick={() => onChange({ ...appearance, size: appearance.size + 2 })}>A+</button>
+                    </div>
+                </fieldset>
+            </div>
+        </details>
+    );
+}
 
-    // "Save my place & exit" from the partial CTA.
-    const handleSaveAndExit = async () => {
-        await handleTrack(false); // paragraph_end recorded for resume
-        onEndSession();
-    };
+export default function Reader({ items, resumePositions, onEndSession, onFinishSession, onRequestRound2, segmentOverride }: ReaderProps) {
+    const [index, setIndex] = useState(0);
+    const [appearance, setAppearance] = useState(readAppearance);
+    const { groups, totalTime } = useMemo(() => groupReads(items), [items]);
+    const group = groups[index];
 
-    // Chunk mode: "Next chunk" — save position and move to next article.
-    const handleChunkNext = async () => {
-        await handleTrack(false); // save paragraph_end, not completed
-        if (currentIndex < liveItems.length - 1) {
-            setCurrentIndex(currentIndex + 1);
-        }
-        // If on last chunk, the end card handles Round 2 / End Session
-    };
+    function changeAppearance(value: Appearance) {
+        setAppearance(value);
+        document.cookie = `${appearanceCookie}=${value.theme}.${value.size}; Path=/; Max-Age=31536000; SameSite=Lax`;
+    }
 
-    // Mark article as finished — excluded from future recommendations
-    const handleMarkFinished = async () => {
-        if (!currentItem) return;
-        if (segmentOverride) { onEndSession(); return; } // skip in demo mode
-        setFinishLoading(true);
-        try {
-            await markFinished(currentItem.content_id);
-        } catch (err) {
-            console.error("Failed to mark as finished:", err);
-        } finally {
-            setFinishLoading(false);
-            onEndSession();
-        }
-    };
-
-    // Chunk mode: "Go Deeper — Round 2"
-    const handleRound2 = async () => {
-        await handleTrack(false);
-        if (!onRequestRound2) return;
-        setRound2Loading(true);
-        try {
-            await onRequestRound2();
-            // Reader re-mounts via key={session_id} in page.tsx
-        } finally {
-            setRound2Loading(false);
-        }
-    };
-
-    // Continue reading: load remaining segments of current article into liveItems
-    const [continueLoading, setContinueLoading] = useState(false);
-
-    const handleContinueArticle = async () => {
-        if (!currentItem || !segment) return;
-        await handleTrack(true); // mark current segment as completed
-        setContinueLoading(true);
-        try {
-            const res = await getContentSegments(currentItem.content_id);
-            // Get segments after the current one
-            const remaining = res.items.filter(
-                (i: RecommendItem) => i.segment_index > segment.segment_index
-            );
-            if (remaining.length > 0) {
-                // Replace liveItems with remaining segments (switch to archive-like mode)
-                setLiveItems(remaining);
-                setCurrentIndex(0);
-                setEffectiveStart(0);
-                setEffectiveEnd(null);
-                setStartTime(Date.now());
-                setWordsRead(0);
-                setShowEndCard(false);
-                scrollRef.current?.scrollTo(0, 0);
-            }
-        } catch (err) {
-            console.error("Failed to load remaining segments:", err);
-        } finally {
-            setContinueLoading(false);
-        }
-    };
-
-    const isLastChunk = chunkMode && currentIndex === liveItems.length - 1;
-
-    // Archive mode: all items belong to the same article (segments passed directly from archive)
-    const isArchiveMode = liveItems.length > 1 && liveItems.every(i => i.content_id === liveItems[0]?.content_id);
-
-    // Whether the current article has more segments beyond this one
-    const hasMoreSegments = segment != null && segment.segment_index < segment.total_segments - 1;
-
-    if (!currentItem) return null;
+    if (!group) return null;
 
     return (
-        <div className="fixed inset-0 z-50 overflow-y-auto bg-[#1c1c1c] text-[#f2f2f0]" ref={scrollRef}>
-            {/* Top Session Progress Bar */}
-            <div className="fixed top-0 left-0 w-full z-50">
-                <div className="h-[2px] w-full bg-accent/10">
-                    <div
-                        className="h-full bg-accent transition-all ease-out duration-500"
-                        style={{ width: `${sessionProgress * 100}%` }}
-                    ></div>
-                </div>
-            </div>
+        <ReadingArticle
+            key={group.items[0].segment_id}
+            items={group.items}
+            index={index}
+            count={groups.length}
+            totalTime={totalTime}
+            articleMinutes={group.minutes}
+            completedTime={group.startsAt}
+            appearance={appearance}
+            onAppearance={changeAppearance}
+            nextItem={groups[index + 1]?.items[0]}
+            onNext={() => index + 1 === groups.length ? (onFinishSession ?? onEndSession)() : setIndex(index + 1)}
+            onExit={onEndSession}
+            onRequestRound2={onRequestRound2}
+            resumePositions={resumePositions}
+            previews={segmentOverride}
+        />
+    );
+}
 
-            {/* Floating Nav */}
-            <nav className="fixed top-0 left-0 w-full px-6 py-5 flex justify-between items-center z-40 bg-gradient-to-b from-[#1c1c1c] via-[#1c1c1c]/80 to-transparent pointer-events-none">
-                <div className="flex items-center gap-4 pointer-events-auto">
-                    <span className="text-xs uppercase tracking-[0.2em] font-medium text-accent/50">TimeRead</span>
-                    {!isArchiveMode && (
-                        <>
-                            <span className="text-accent/20">·</span>
-                            <span className="text-[10px] uppercase tracking-widest text-accent/40">
-                                {currentIndex + 1} of {liveItems.length}
-                            </span>
-                        </>
-                    )}
-                </div>
-                <div className="flex items-center gap-6 pointer-events-auto">
-                    <button onClick={handleEndSession} className="text-accent/40 hover:text-accent/80 transition-colors text-xs uppercase tracking-widest">
-                        Exit
+function ReadingArticle({
+    items, index, count, totalTime, articleMinutes, completedTime, appearance, onAppearance,
+    nextItem, onNext, onExit, onRequestRound2, resumePositions, previews,
+}: {
+    items: RecommendItem[];
+    index: number;
+    count: number;
+    totalTime: number;
+    articleMinutes: number;
+    completedTime: number;
+    appearance: Appearance;
+    onAppearance: (value: Appearance) => void;
+    nextItem?: RecommendItem;
+    onNext: () => void;
+    onExit: () => void;
+    onRequestRound2?: () => Promise<void>;
+    resumePositions?: Record<string, number>;
+    previews?: Record<string, SegmentResponse>;
+}) {
+    const [segments, setSegments] = useState<Record<string, SegmentResponse>>(() => previews ?? {});
+    const [loadError, setLoadError] = useState("");
+    const [attempt, setAttempt] = useState(0);
+    const [saveError, setSaveError] = useState("");
+    const [saving, setSaving] = useState(false);
+    const [heroFailed, setHeroFailed] = useState(false);
+    const [paragraphsRead, setParagraphsRead] = useState(0);
+    const loaded = useRef(segments);
+    const navigating = useRef(false);
+    const mounted = useRef(false);
+    const observed = useRef(0);
+    const saved = useRef<Record<string, number>>({ ...resumePositions });
+    const saveQueue = useRef<Promise<void>>(Promise.resolve());
+    const startedAt = useRef(0);
+    const restoreTop = useRef<number | undefined>(undefined);
+    const pendingResume = useRef(false);
+    const resizeAnchor = useRef<{ element: HTMLElement; distance: number; fraction: number } | null>(null);
+    const checkpointTimer = useRef<number | undefined>(undefined);
+    const scrollFrame = useRef<number | undefined>(undefined);
+    const bodyRef = useRef<HTMLElement>(null);
+    const chromeRef = useRef<HTMLElement>(null);
+    const scrollRef = useRef<HTMLDialogElement>(null);
+    const item = items[0];
+    const segment = segments[item.segment_id];
+    const { sections, lineEnds, wordsThrough, markdown, resumeAt } = useMemo(
+        () => buildReadingPage(items, segments, resumePositions), [items, segments, resumePositions],
+    );
+    const allLoaded = sections.length === items.length;
+    const showArticle = Boolean(segment) && (allLoaded || resumeAt < lineEnds.length);
+    const title = segment?.title ?? item.title;
+    const original = segment && !previews ? webUrl(segment.url) : undefined;
+    const cover = segment?.cover_image ? webUrl(segment.cover_image, segment.url) : undefined;
+    const published = segment?.publish_date ? new Date(segment.publish_date) : undefined;
+    const position = Math.max(resumeAt, paragraphsRead);
+    const timeRead = sections.reduce((sum, section) => {
+        const read = Math.min(section.length, Math.max(0, position - section.offset));
+        const wordCount = wordsThrough[section.offset + section.length] - wordsThrough[section.offset];
+        const readWords = wordsThrough[section.offset + read] - wordsThrough[section.offset];
+        return sum + (wordCount ? readWords / wordCount : 0) * section.item.estimated_time;
+    }, 0);
+    const progress = totalTime ? (completedTime + timeRead) / totalTime : 0;
+
+    useEffect(() => {
+        mounted.current = true;
+        const dialog = scrollRef.current;
+        dialog?.showModal();
+        return () => {
+            mounted.current = false;
+            dialog?.close();
+            window.clearTimeout(checkpointTimer.current);
+            if (scrollFrame.current !== undefined) window.cancelAnimationFrame(scrollFrame.current);
+            scrollFrame.current = undefined;
+        };
+    }, []);
+
+    useEffect(() => {
+        if (previews) return;
+        const controller = new AbortController();
+        const pending = items.filter((entry) => !loaded.current[entry.segment_id]);
+
+        async function loadArticle() {
+            let cursor = 0;
+            while (cursor < pending.length) {
+                const batch = pending.slice(cursor, cursor + (cursor === 0 ? 1 : 6));
+                cursor += batch.length;
+                const results = await Promise.allSettled(batch.map((entry) => getSegment(entry.content_id, entry.segment_id, controller.signal)));
+                if (controller.signal.aborted) return;
+
+                let error: unknown;
+                const next = { ...loaded.current };
+                for (const result of results) {
+                    if (result.status === "fulfilled") next[result.value.segment_id] = result.value;
+                    else error = result.reason;
+                }
+                loaded.current = next;
+                setSegments(next);
+                if (error) {
+                    setLoadError(error instanceof Error ? error.message : "Could not load this read.");
+                    return;
+                }
+            }
+        }
+        void loadArticle();
+        return () => controller.abort();
+    }, [items, previews, attempt]);
+
+    useLayoutEffect(() => {
+        const scroller = scrollRef.current;
+        if (!scroller || !showArticle) return;
+        if (!startedAt.current) {
+            startedAt.current = performance.now();
+            observed.current = resumeAt;
+        } else if (!pendingResume.current) {
+            return;
+        }
+        if (!resumeAt) return;
+
+        const previousLine = lineEnds[resumeAt - 1];
+        const markers = Array.from(bodyRef.current?.querySelectorAll<HTMLElement>("[data-reading-line]") ?? []);
+        const target = markers.find((marker) => Number(marker.dataset.readingLine) > previousLine);
+        target?.scrollIntoView({ block: "start" });
+        restoreTop.current = scroller.scrollTop;
+        // A checkpoint at the end of the loaded text may need more room below it.
+        pendingResume.current = !allLoaded && (!target || scroller.scrollTop + scroller.clientHeight >= scroller.scrollHeight - 2);
+    }, [showArticle, resumeAt, lineEnds, allLoaded]);
+
+    useLayoutEffect(() => {
+        const anchor = resizeAnchor.current;
+        const scroller = scrollRef.current;
+        const toolbar = chromeRef.current;
+        if (!anchor || !scroller || !toolbar) return;
+
+        resizeAnchor.current = null;
+        const { top, height } = anchor.element.getBoundingClientRect();
+        scroller.scrollTop += top + height * anchor.fraction - toolbar.getBoundingClientRect().bottom - anchor.distance;
+        restoreTop.current = scroller.scrollTop;
+    }, [appearance.size]);
+
+    function changeReadingAppearance(value: Appearance) {
+        const scroller = scrollRef.current;
+        const toolbar = chromeRef.current;
+        if (value.size !== appearance.size && scroller?.scrollTop && toolbar) {
+            const line = toolbar.getBoundingClientRect().bottom;
+            const markers = Array.from(bodyRef.current?.querySelectorAll<HTMLElement>("[data-reading-line]") ?? []);
+            const element = markers.find((marker) => marker.getBoundingClientRect().bottom > line);
+            if (element) {
+                const { top, height } = element.getBoundingClientRect();
+                const fraction = height > 0 ? Math.max(0, (line - top) / height) : 0;
+                resizeAnchor.current = { element, fraction, distance: Math.max(0, top - line) };
+            }
+        }
+        onAppearance(value);
+    }
+
+    function measureProgress() {
+        const scroller = scrollRef.current;
+        if (!scroller || pendingResume.current || scroller.scrollTop <= 0 || scroller.scrollTop === restoreTop.current) return 0;
+        restoreTop.current = undefined;
+        const viewport = scroller.getBoundingClientRect();
+        const readingLine = viewport.top + viewport.height * 0.58;
+        let lastLine = 0;
+        for (const block of bodyRef.current?.querySelectorAll<HTMLElement>("[data-reading-line]") ?? []) {
+            if (block.getBoundingClientRect().bottom <= readingLine) {
+                lastLine = Math.max(lastLine, Number(block.dataset.readingLine));
+            }
+        }
+        const firstUnread = lineEnds.findIndex((line) => line > lastLine);
+        return firstUnread < 0 ? lineEnds.length : firstUnread;
+    }
+
+    function interruptResume() {
+        pendingResume.current = false;
+    }
+
+    function saveProgress(read: number) {
+        const pending = saveQueue.current.then(async () => {
+            if (!startedAt.current || previews) return;
+            const updates = sections.flatMap((section) => {
+                const { item, start, offset, length, paragraphCount } = section;
+                const previous = Math.max(saved.current[item.segment_id] ?? start, start);
+                const end = start + Math.min(length, Math.max(0, read - offset));
+                if (end <= previous) return [];
+                const words = wordsThrough[offset + end - start] - wordsThrough[offset + previous - start];
+                return [{ id: item.segment_id, end, completed: end === paragraphCount, words, paragraphs: end - previous }];
+            });
+            const newParagraphs = updates.reduce((sum, update) => sum + update.paragraphs, 0);
+            const elapsed = performance.now() - startedAt.current;
+            for (const update of updates) {
+                const milliseconds = elapsed * update.paragraphs / newParagraphs;
+                await trackReading({
+                    segment_id: update.id,
+                    time_spent: milliseconds / 1000,
+                    words_read: update.words,
+                    completed: update.completed,
+                    paragraph_end: update.end,
+                });
+                saved.current[update.id] = update.end;
+                startedAt.current += milliseconds;
+            }
+            if (updates.length && mounted.current) setSaveError("");
+        });
+        saveQueue.current = pending.catch(() => {});
+        return pending;
+    }
+
+    function handleScroll() {
+        if (!showArticle || scrollFrame.current !== undefined) return;
+        scrollFrame.current = window.requestAnimationFrame(() => {
+            scrollFrame.current = undefined;
+            const read = measureProgress();
+            if (read <= observed.current) return;
+            observed.current = read;
+            setParagraphsRead(read);
+            if (previews || navigating.current) return;
+            window.clearTimeout(checkpointTimer.current);
+            // The end of the article is confirmed by its footer or Save & exit.
+            const checkpoint = allLoaded ? Math.min(read, lineEnds.length - 1) : read;
+            checkpointTimer.current = window.setTimeout(() => {
+                void saveProgress(checkpoint).catch(() => {
+                    if (mounted.current && !navigating.current) setSaveError("Couldn’t sync your place. Save & exit will retry.");
+                });
+            }, 2200);
+        });
+    }
+
+    function followArticleFragment(event: MouseEvent<HTMLElement>) {
+        if (event.metaKey || event.ctrlKey || event.shiftKey || event.altKey || !(event.target instanceof Element)) return;
+        const href = event.target.closest('a[href^="#"]')?.getAttribute("href");
+        if (!href) return;
+        const target = document.getElementById(href.slice(1));
+        if (!target || !event.currentTarget.contains(target)) return;
+        event.preventDefault();
+        pendingResume.current = false;
+        if (target.tabIndex < 0) target.tabIndex = -1;
+        target.focus({ preventScroll: true });
+        target.scrollIntoView({ block: "start" });
+        restoreTop.current = scrollRef.current?.scrollTop;
+    }
+
+    async function navigate(complete: boolean, action: () => void | Promise<void>) {
+        if (navigating.current) return;
+        navigating.current = true;
+        window.clearTimeout(checkpointTimer.current);
+        setSaving(true);
+        setSaveError("");
+        try {
+            await saveProgress(complete ? lineEnds.length : Math.max(observed.current, measureProgress()));
+            await action();
+        } catch (error) {
+            setSaveError(error instanceof Error ? error.message : "Could not save your place. Try again.");
+        } finally {
+            navigating.current = false;
+            if (mounted.current) setSaving(false);
+        }
+    }
+
+    function retry() {
+        setLoadError("");
+        setAttempt((count) => count + 1);
+    }
+
+    return (
+        <dialog ref={scrollRef} aria-label="Reader" onScroll={handleScroll} className="reader-surface"
+            onWheel={interruptResume} onTouchMove={interruptResume} onPointerDown={interruptResume} onKeyDown={interruptResume}
+            onCancel={(event) => {
+                event.preventDefault();
+                const settings = event.currentTarget.querySelector<HTMLDetailsElement>(".reader-settings[open]");
+                if (settings) {
+                    settings.open = false;
+                    settings.querySelector("summary")?.focus({ preventScroll: true });
+                    return;
+                }
+                void navigate(false, onExit);
+            }}
+            data-theme={appearance.theme} style={{ fontSize: `${appearance.size / 16}rem` }}>
+            <header className="reader-chrome" ref={chromeRef}>
+                <nav className="reader-toolbar" aria-label="Reader controls">
+                    <button type="button" className="reader-back" disabled={saving} onClick={() => navigate(false, onExit)}>
+                        <span aria-hidden="true">←</span> Save &amp; exit
                     </button>
-                </div>
-            </nav>
-
-            {/* Main Content */}
-            <main className="relative flex flex-col items-center px-6 pt-24 pb-40">
-                {loading ? (
-                    <div className="flex items-center justify-center h-64">
-                        <div className="text-accent/40 uppercase tracking-widest text-xs">Loading…</div>
+                    <div className="reader-location">
+                        <span className="reader-wordmark">Time<span>Read</span></span>
+                        {count > 1 && <span className="reader-count">{index + 1} of {count}</span>}
                     </div>
-                ) : segment ? (
-                    <article className="w-full max-w-[680px] mx-auto">
-                        {/* Hero image — first segment only, hidden if null or load fails */}
-                        {segment.cover_image && !heroFailed && segment.segment_index === 0 && (
-                            <div className="w-full aspect-video -mx-6 mb-10 overflow-hidden" style={{ width: "calc(100% + 3rem)" }}>
-                                <img
-                                    src={segment.cover_image}
-                                    alt={segment.title}
-                                    className="w-full h-full object-cover"
-                                    loading="eager"
-                                    onError={() => setHeroFailed(true)}
-                                />
+                    <ReadingSettings appearance={appearance} onChange={changeReadingAppearance} />
+                </nav>
+                <progress className="reader-progress" max={100} value={Math.min(100, Math.round(progress * 100))}
+                    aria-label="Reading progress" />
+                {saveError && <p role="alert" className="reader-notice">{saveError}</p>}
+            </header>
+            <div className="reader-page">
+                {showArticle && segment ? (
+                    <article aria-labelledby="reader-title">
+                        <header className="reader-story-header">
+                            {segment.source && <p className="reader-source">{segment.source}</p>}
+                            <h1 id="reader-title">{title}</h1>
+                            <div className="reader-byline">
+                                {segment.author && <span className="reader-author">{segment.author}</span>}
+                                {published && Number.isFinite(published.valueOf()) && (
+                                    <time dateTime={published.toISOString()}>{articleDate.format(published)}</time>
+                                )}
+                                <span>{formatReadingTime(articleMinutes)} read</span>
+                                {(item.is_continuation || resumeAt > 0) && <span>Continuing</span>}
                             </div>
-                        )}
-
-                        {/* Article Header */}
-                        <header className="mb-10">
-                            {/* Source badge */}
-                            {segment.source && (
-                                <div className="mb-4">
-                                    <span className="text-[10px] uppercase tracking-[0.25em] font-semibold text-accent/60">
-                                        {segment.source}
-                                    </span>
-                                </div>
-                            )}
-
-                            {/* Title */}
-                            <h1 className="text-4xl md:text-5xl font-bold text-[#f2f2f0] leading-[1.15] mb-6 tracking-tight" style={{ fontFamily: "var(--font-reader)" }}>
-                                {segment.title}
-                            </h1>
-
-                            {/* Byline */}
-                            {segment.author && (
-                                <div className="flex items-center gap-3 py-4 border-y border-white/10">
-                                    <FaviconAvatar author={segment.author} source={segment.source} />
-                                    <div className="flex items-center gap-1.5 text-sm text-[#f2f2f0]/60 flex-wrap">
-                                        <span className="font-medium text-[#f2f2f0]/80">{segment.author}</span>
-                                        {segment.publish_date && (
-                                            <>
-                                                <span className="text-[#f2f2f0]/30">·</span>
-                                                <span>{new Date(segment.publish_date).toLocaleDateString("en-US", { month: "short", day: "numeric", year: "numeric" })}</span>
-                                            </>
-                                        )}
-                                        <span className="text-[#f2f2f0]/30">·</span>
-                                        <span>{Math.round(currentItem.estimated_time)} min read</span>
-                                        {isPartialChunk && (
-                                            <>
-                                                <span className="text-[#f2f2f0]/30">·</span>
-                                                <span className="text-[10px] uppercase tracking-[0.2em] text-accent/40">partial</span>
-                                            </>
-                                        )}
-                                    </div>
-                                </div>
-                            )}
-                            {/* Byline without author (still show date + read time) */}
-                            {!segment.author && (
-                                <div className="flex items-center gap-2 text-sm text-[#f2f2f0]/50">
-                                    {segment.publish_date && (
-                                        <>
-                                            <span>{new Date(segment.publish_date).toLocaleDateString("en-US", { month: "short", day: "numeric", year: "numeric" })}</span>
-                                            <span className="text-[#f2f2f0]/20">·</span>
-                                        </>
-                                    )}
-                                    <span>{Math.round(currentItem.estimated_time)} min read</span>
-                                </div>
+                            {original && (
+                                <a className="reader-original" href={original} target="_blank" rel="noreferrer">
+                                    View original <span aria-hidden="true">↗</span>
+                                </a>
                             )}
                         </header>
-
-                        {/* Article Body */}
-                        <section className="reader-text">
-                            <ReactMarkdown components={{
-                                img: (props) => <SafeImage {...props} baseUrl={segment.url} />
-                            }}>
-                                {visibleParagraphs.join("\n\n")}
-                            </ReactMarkdown>
+                        {cover && !heroFailed && !item.is_continuation && !markdown.includes(cover) && (
+                            <figure className="reader-cover">
+                                {/* eslint-disable-next-line @next/next/no-img-element -- Publisher images use arbitrary hosts. */}
+                                <img src={cover} alt="" decoding="async" referrerPolicy="no-referrer"
+                                    onError={() => setHeroFailed(true)} />
+                            </figure>
+                        )}
+                        <section className="reader-text" ref={bodyRef} onClick={followArticleFragment} aria-label="Article text">
+                            <ReaderMarkdown markdown={markdown} source={segment.url} title={title} />
                         </section>
-
-                        {/* Footer CTA */}
-                        <footer className="mt-16 pt-10 border-t border-accent/10">
-                            <div className="flex flex-col items-center gap-5">
-                                {isPartialChunk && chunkMode ? (
-                                    // Chunk mode end card
+                        {allLoaded ? (
+                            <footer className="reader-end">
+                                {nextItem && nextItem.content_id !== item.content_id && (
+                                    <p className="reader-up-next">Up next <strong>{nextItem.title}</strong></p>
+                                )}
+                                {items.at(-1)?.paragraph_end != null && !nextItem && (
+                                    <p className="reader-up-next">Your next session can pick up here.</p>
+                                )}
+                                <button type="button" className="reader-continue" disabled={saving} onClick={() => navigate(true, onNext)}>
+                                    <span>{saving ? "Saving…" : nextItem
+                                        ? nextItem.content_id === item.content_id ? "Continue reading" : "Next read"
+                                        : resumePositions ? "Finish article" : "Finish session"}</span>
+                                    <span aria-hidden="true">→</span>
+                                </button>
+                                {!nextItem && onRequestRound2 && (
+                                    <button type="button" className="reader-secondary" disabled={saving}
+                                        onClick={() => navigate(true, onRequestRound2)}>
+                                        Read another round
+                                    </button>
+                                )}
+                            </footer>
+                        ) : (
+                            <div className="reader-end">
+                                {loadError ? (
                                     <>
-                                        <div className="text-center mb-2">
-                                            <p className="text-[10px] uppercase tracking-[0.3em] text-accent/40 mb-2">
-                                                Article {currentIndex + 1} of {liveItems.length}
-                                            </p>
-                                            <p className="text-accent font-bold text-2xl leading-snug" style={{ fontFamily: "var(--font-reader)" }}>
-                                                {isLastChunk ? "You've sampled all articles!" : "Chunk complete"}
-                                            </p>
-                                            {remainingSegmentMinutes > 0 && !isLastChunk && (
-                                                <p className="text-xs text-accent/40 mt-2">
-                                                    ~{remainingSegmentMinutes} min left in this article
-                                                </p>
-                                            )}
-                                        </div>
-
-                                        {/* Read Full Article — always available */}
-                                        <button
-                                            onClick={handleContinuePartial}
-                                            className="w-full max-w-sm bg-accent text-[#0f0f0f] py-4 rounded-xl font-bold uppercase tracking-[0.15em] transition-all hover:opacity-90"
-                                        >
-                                            Read Full Article{remainingSegmentMinutes > 0 ? ` · ~${remainingSegmentMinutes} min left` : ""}
-                                        </button>
-
-                                        {isLastChunk ? (
-                                            // Last chunk → Round 2 or End
-                                            <div className="w-full max-w-sm space-y-3">
-                                                <button
-                                                    onClick={handleRound2}
-                                                    disabled={round2Loading}
-                                                    className="w-full bg-accent/10 border border-accent/20 text-accent py-4 rounded-xl font-bold uppercase tracking-[0.12em] transition-all hover:bg-accent/20 disabled:opacity-40"
-                                                >
-                                                    {round2Loading ? "Loading…" : "Go Deeper — Round 2"}
-                                                </button>
-                                                <button
-                                                    onClick={handleEndSession}
-                                                    className="w-full py-3 text-[11px] uppercase tracking-widest text-accent/40 hover:text-accent border border-accent/10 hover:border-accent/30 rounded-xl transition-all"
-                                                >
-                                                    End Session
-                                                </button>
-                                            </div>
-                                        ) : (
-                                            // Next chunk
-                                            <div className="w-full max-w-sm space-y-3">
-                                                <button
-                                                    onClick={handleChunkNext}
-                                                    className="w-full bg-accent/10 border border-accent/20 text-accent py-4 rounded-xl font-bold uppercase tracking-[0.12em] transition-all hover:bg-accent/20 flex justify-center items-center gap-2"
-                                                >
-                                                    Next: {liveItems[currentIndex + 1]?.title.slice(0, 30)}{(liveItems[currentIndex + 1]?.title.length ?? 0) > 30 ? "…" : ""} →
-                                                </button>
-                                                <button
-                                                    onClick={handleEndSession}
-                                                    className="w-full py-3 text-[11px] uppercase tracking-widest text-accent/40 hover:text-accent border border-accent/10 hover:border-accent/30 rounded-xl transition-all"
-                                                >
-                                                    End Session
-                                                </button>
-                                            </div>
-                                        )}
-                                    </>
-                                ) : isPartialChunk ? (
-                                    // Single-article partial chunk CTA — "Want to finish this article?"
-                                    <>
-                                        <div className="text-center mb-2">
-                                            <p className="text-[10px] uppercase tracking-[0.3em] text-accent/40 mb-3">
-                                                You&apos;ve finished your {Math.round(currentItem.estimated_time)} min chunk
-                                            </p>
-                                            <p className="text-accent font-bold text-2xl leading-snug" style={{ fontFamily: "var(--font-reader)" }}>
-                                                Want to finish this article?
-                                            </p>
-                                            {remainingSegmentMinutes > 0 && (
-                                                <p className="text-xs text-accent/40 mt-2">
-                                                    ~{remainingSegmentMinutes} min remaining
-                                                </p>
-                                            )}
-                                        </div>
-                                        <button
-                                            onClick={handleContinuePartial}
-                                            className="w-full max-w-sm bg-accent text-[#0f0f0f] py-4 rounded-xl font-bold uppercase tracking-[0.15em] transition-all hover:opacity-90 flex justify-center items-center gap-2"
-                                        >
-                                            Continue reading this article{remainingSegmentMinutes > 0 ? ` · ~${remainingSegmentMinutes} min left` : ""} →
-                                        </button>
-                                        <button
-                                            onClick={handleSaveAndExit}
-                                            className="w-full max-w-sm py-3 text-[11px] uppercase tracking-widest text-accent/40 hover:text-accent border border-accent/10 hover:border-accent/30 rounded-xl transition-all"
-                                        >
-                                            Save my place &amp; exit
-                                        </button>
+                                        <p role="alert">{loadError}</p>
+                                        <button type="button" className="reader-secondary" onClick={retry}>Retry loading</button>
                                     </>
                                 ) : (
-                                    // Normal end-of-segment CTA
-                                    <>
-                                        <div className="text-center mb-2">
-                                            <p className="text-[10px] uppercase tracking-[0.3em] text-accent/40 mb-3">
-                                                Finished reading
-                                            </p>
-                                            <p className="font-bold text-xl text-slate-100 leading-snug" style={{ fontFamily: "var(--font-reader)" }}>
-                                                {segment.title}
-                                            </p>
-                                        </div>
-
-                                        {/* Archive mode: next segment of the same article */}
-                                        {isArchiveMode && currentIndex < liveItems.length - 1 ? (
-                                            <div className="w-full max-w-sm space-y-3">
-                                                <button
-                                                    onClick={handleNext}
-                                                    className="w-full max-w-sm bg-accent text-[#0f0f0f] py-4 rounded-xl font-bold uppercase tracking-[0.15em] transition-all hover:opacity-90 flex justify-center items-center gap-2"
-                                                >
-                                                    Continue reading this article →
-                                                </button>
-                                                <button
-                                                    onClick={handleEndSession}
-                                                    className="w-full py-3 text-[11px] uppercase tracking-widest text-accent/40 hover:text-accent border border-accent/10 hover:border-accent/30 rounded-xl transition-all"
-                                                >
-                                                    Exit
-                                                </button>
-                                            </div>
-                                        ) : isArchiveMode ? (
-                                            // Archive mode: finished the whole article
-                                            <div className="w-full max-w-sm space-y-3">
-                                                <div className="text-center py-4">
-                                                    <p className="text-accent/60 text-sm mb-1">Article complete!</p>
-                                                </div>
-                                                <button
-                                                    onClick={onEndSession}
-                                                    className="w-full bg-accent text-[#0f0f0f] py-4 rounded-xl font-bold uppercase tracking-[0.15em] transition-all hover:opacity-90"
-                                                >
-                                                    Back to Library
-                                                </button>
-                                                <button
-                                                    onClick={handleMarkFinished}
-                                                    disabled={finishLoading}
-                                                    className="w-full py-3 text-[11px] uppercase tracking-widest text-accent/30 hover:text-accent/60 transition-colors disabled:opacity-40"
-                                                >
-                                                    {finishLoading ? "Saving…" : "Done with this article — don't show again"}
-                                                </button>
-                                            </div>
-                                        ) : hasMoreSegments ? (
-                                            // Normal session: article has more segments — offer to continue
-                                            <div className="w-full max-w-sm space-y-3">
-                                                <button
-                                                    onClick={handleContinueArticle}
-                                                    disabled={continueLoading}
-                                                    className="w-full bg-accent text-[#0f0f0f] py-4 rounded-xl font-bold uppercase tracking-[0.15em] transition-all hover:opacity-90 flex justify-center items-center gap-2 disabled:opacity-40"
-                                                >
-                                                    {continueLoading ? "Loading…" : `Continue Reading · ${segment!.total_segments - segment!.segment_index - 1} part${segment!.total_segments - segment!.segment_index - 1 > 1 ? "s" : ""} left`}
-                                                </button>
-                                                {currentIndex < liveItems.length - 1 && (
-                                                    <button
-                                                        onClick={handleNext}
-                                                        className="w-full bg-accent/10 border border-accent/20 text-accent py-4 rounded-xl font-bold uppercase tracking-[0.12em] transition-all hover:bg-accent/20 flex justify-center items-center gap-2"
-                                                    >
-                                                        Next: {liveItems[currentIndex + 1].title.slice(0, 30)}{liveItems[currentIndex + 1].title.length > 30 ? "…" : ""} →
-                                                    </button>
-                                                )}
-                                                <button
-                                                    onClick={handleEndSession}
-                                                    className="w-full py-3 text-[11px] uppercase tracking-widest text-accent/40 hover:text-accent border border-accent/10 hover:border-accent/30 rounded-xl transition-all"
-                                                >
-                                                    Exit
-                                                </button>
-                                            </div>
-                                        ) : currentIndex < liveItems.length - 1 ? (
-                                            // Normal session: next article
-                                            <div className="w-full max-w-sm space-y-3">
-                                                <button
-                                                    onClick={handleNext}
-                                                    className="w-full bg-accent/10 border border-accent/20 text-accent py-4 rounded-xl font-bold uppercase tracking-[0.12em] transition-all hover:bg-accent/20 flex justify-center items-center gap-2"
-                                                >
-                                                    Next: {liveItems[currentIndex + 1].title.slice(0, 35)}{liveItems[currentIndex + 1].title.length > 35 ? "…" : ""} →
-                                                </button>
-                                                <button
-                                                    onClick={handleMarkFinished}
-                                                    disabled={finishLoading}
-                                                    className="w-full py-3 text-[11px] uppercase tracking-widest text-accent/30 hover:text-accent/60 transition-colors disabled:opacity-40"
-                                                >
-                                                    {finishLoading ? "Saving…" : "Done with this article — don't show again"}
-                                                </button>
-                                            </div>
-                                        ) : (
-                                            // Normal session: last article done
-                                            <div className="w-full max-w-sm space-y-3">
-                                                <div className="text-center py-4">
-                                                    <p className="text-accent/60 text-sm mb-1">You&apos;ve completed your reading session!</p>
-                                                    <p className="text-accent/30 text-xs">{Math.round(totalTime)} minutes well spent</p>
-                                                </div>
-                                                <button
-                                                    onClick={onEndSession}
-                                                    className="w-full bg-accent text-[#0f0f0f] py-4 rounded-xl font-bold uppercase tracking-[0.15em] transition-all hover:opacity-90"
-                                                >
-                                                    Back to Home
-                                                </button>
-                                                <button
-                                                    onClick={handleMarkFinished}
-                                                    disabled={finishLoading}
-                                                    className="w-full py-3 text-[11px] uppercase tracking-widest text-accent/30 hover:text-accent/60 transition-colors disabled:opacity-40"
-                                                >
-                                                    {finishLoading ? "Saving…" : "Done with this article — don't show again"}
-                                                </button>
-                                            </div>
-                                        )}
-                                    </>
+                                    <p role="status">Loading more of this article…</p>
                                 )}
                             </div>
-                        </footer>
+                        )}
                     </article>
+                ) : loadError ? (
+                    <div className="reader-loading">
+                        <p role="alert">{loadError}</p>
+                        <button type="button" className="reader-secondary" onClick={retry}>Retry</button>
+                    </div>
                 ) : (
-                    <div className="text-center text-accent/50 pt-20">Failed to load content.</div>
+                    <div className="reader-loading" role="status">
+                        <span>Loading article</span>
+                        <h1>{title}</h1>
+                        <div className="reader-loading-lines" aria-hidden="true"><i /><i /><i /></div>
+                    </div>
                 )}
-            </main>
-
-            {/* Bottom stats — chunk mode shows article pills, normal mode shows progress pill */}
-            {segment && !showEndCard && (
-                chunk.isChunkMode ? (
-                    // Chunk mode: N article progress pills
-                    <div className="fixed bottom-8 left-1/2 -translate-x-1/2 z-50 flex items-center gap-2 px-5 py-2.5 bg-[#0f0e0c]/95 backdrop-blur-sm border border-accent/10 rounded-full shadow-xl">
-                        {liveItems.map((_, i) => (
-                            <div key={i} className="relative h-1 w-8 bg-accent/15 rounded-full overflow-hidden">
-                                <div
-                                    className="absolute inset-y-0 left-0 bg-accent rounded-full transition-all duration-300"
-                                    style={{
-                                        width: i < currentIndex ? "100%" : i === currentIndex ? `${scrollPercent}%` : "0%",
-                                    }}
-                                />
-                            </div>
-                        ))}
-                        <div className="h-3 w-px bg-accent/20 mx-1" />
-                        <span className="text-[10px] text-accent/50 uppercase tracking-widest">
-                            {currentIndex + 1}/{liveItems.length}
-                        </span>
-                    </div>
-                ) : (
-                    // Normal mode: single progress pill
-                    <div className="fixed bottom-8 left-1/2 -translate-x-1/2 z-50 px-5 py-2.5 bg-[#0f0e0c]/95 backdrop-blur-sm border border-accent/10 rounded-full flex items-center gap-5 shadow-xl">
-                        <div className="flex items-center gap-2.5">
-                            <div className="w-16 h-0.5 bg-accent/15 rounded-full overflow-hidden">
-                                <div
-                                    className="h-full bg-accent rounded-full transition-all duration-300"
-                                    style={{ width: `${scrollPercent}%` }}
-                                ></div>
-                            </div>
-                            <span className="text-[11px] text-accent font-semibold tabular-nums">
-                                {scrollPercent}%
-                            </span>
-                        </div>
-                        <div className="h-3 w-px bg-accent/20"></div>
-                        <span className="text-[10px] text-accent/50 uppercase tracking-widest">
-                            {Math.ceil(timeRemaining)} min left
-                        </span>
-                    </div>
-                )
-            )}
-        </div>
+            </div>
+        </dialog>
     );
 }

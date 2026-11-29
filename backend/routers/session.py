@@ -9,7 +9,8 @@ from sqlalchemy import func
 from auth import verify_api_key
 from db.database import get_db
 from models.content import Content, Segment, ReadingSession, UserStats
-from models.schemas import TrackRequest, TrackResponse, SegmentResponse, RecommendItem, RecommendResponse, ManualSessionRequest
+from models.schemas import ArticleReadingPlan, ManualSessionRequest, RecommendResponse, SegmentResponse, TrackRequest, TrackResponse
+from services.recommender import article_pack, manual_pack
 from services.text_utils import split_paragraphs
 
 logger = logging.getLogger(__name__)
@@ -29,7 +30,7 @@ def get_segment(content_id: uuid.UUID, segment_id: uuid.UUID, db: Session = Depe
         raise HTTPException(status_code=404, detail="Segment not found")
 
     content = db.query(Content).filter(Content.id == content_id).first()
-    if not content:
+    if not content or content.is_deleted:
         raise HTTPException(status_code=404, detail="Content not found")
 
     total_segments = (
@@ -56,160 +57,31 @@ def get_segment(content_id: uuid.UUID, segment_id: uuid.UUID, db: Session = Depe
     )
 
 
-@router.get("/content/{content_id}/segments", response_model=RecommendResponse)
-def get_content_segments(content_id: uuid.UUID, db: Session = Depends(get_db)):
-    """Return all segments of a content item as a RecommendResponse so the Reader can consume them directly."""
-    content = db.query(Content).filter(Content.id == content_id).first()
-    if not content:
+@router.get("/content/{content_id}/segments", response_model=ArticleReadingPlan, response_model_exclude_unset=True)
+def get_content_segments(
+    content_id: uuid.UUID, resume: bool = False, include_context: bool = False, db: Session = Depends(get_db),
+):
+    """Return the saved article, optionally including read sections and their checkpoints."""
+    content = db.get(Content, content_id)
+    if not content or content.is_deleted:
         raise HTTPException(status_code=404, detail="Content not found")
     if content.status != "ready":
         raise HTTPException(status_code=409, detail=f"Content is not ready (status: {content.status})")
-
-    segments = (
-        db.query(Segment)
-        .filter(Segment.content_id == content_id)
-        .order_by(Segment.segment_index)
-        .all()
-    )
-    if not segments:
+    pack = article_pack(db, content_id, resume, include_context)
+    if not pack["items"]:
         raise HTTPException(status_code=404, detail="No segments found for this content")
-
-    total_segments = len(segments)
-    # Use word_count / 200 WPM — same formula as the recommender
-    total_article_time = round(sum(seg.word_count for seg in segments) / 200, 1)
-    items = [
-        RecommendItem(
-            content_id=content.id,
-            segment_id=seg.id,
-            title=content.title,
-            source=content.source,
-            author=content.author,
-            content_type=content.content_type,
-            estimated_time=round(seg.word_count / 200, 1),
-            article_total_time=total_article_time,
-            segment_index=seg.segment_index,
-            total_segments=total_segments,
-            is_continuation=seg.segment_index > 0,
-        )
-        for seg in segments
-    ]
-
-    return RecommendResponse(
-        session_id=uuid.uuid4(),
-        total_estimated_time=total_article_time,
-        items=items,
-    )
+    return pack
 
 
 @router.post("/session/manual", response_model=RecommendResponse)
 def manual_session(req: ManualSessionRequest, db: Session = Depends(get_db)):
-    """Build a chunk reading session from explicitly selected articles.
-
-    Divides time_budget equally across N content_ids. For each article,
-    picks up from the last tracked paragraph_end (resumption-aware).
-    Minimum chunk: 1 minute. Articles not yet ready are silently skipped.
-
-    Flow:
-      content_ids[] + time_budget
-        → chunk_minutes = max(1, budget / N)
-        → for each article: find segment, lookup last paragraph_end,
-          walk paragraphs until chunk_words reached
-        → return RecommendItem[] with paragraph_start/end set per chunk
-    """
+    """Share the time budget across the selected articles."""
     if not req.content_ids:
         raise HTTPException(status_code=400, detail="No articles selected")
-    if req.time_budget <= 0:
-        raise HTTPException(status_code=400, detail="time_budget must be positive")
-
-    n = len(req.content_ids)
-    chunk_minutes = max(1.0, req.time_budget / n)
-
-    # Use 200 WPM consistently — matches all display-time calculations.
-    # The user's tracked reading_speed is ignored for chunk sizing to prevent
-    # inflated speeds (from scroll-based tracking) from making chunks too large.
-    chunk_words = chunk_minutes * 200
-
-    # Batch-fetch reading history for all first segments (single query)
-    # Maps segment_id → last paragraph_end
-    items = []
-    for content_id in req.content_ids:
-        content = db.query(Content).filter(Content.id == content_id).first()
-        if not content or content.status != "ready":
-            continue
-
-        segment = (
-            db.query(Segment)
-            .filter(Segment.content_id == content_id)
-            .order_by(Segment.segment_index)
-            .first()
-        )
-        if not segment:
-            continue
-
-        total_segments = (
-            db.query(func.count(Segment.id))
-            .filter(Segment.content_id == content_id)
-            .scalar()
-        )
-
-        # Full article time = sum of word counts / 200 WPM
-        article_total_time = round(
-            (db.query(func.sum(Segment.word_count))
-             .filter(Segment.content_id == content_id)
-             .scalar() or 0) / 200,
-            1,
-        )
-
-        # Resumption: last paragraph_end for this segment
-        last_session = (
-            db.query(ReadingSession)
-            .filter(ReadingSession.segment_id == segment.id)
-            .order_by(ReadingSession.ended_at.desc())
-            .first()
-        )
-        para_start = 0
-        if last_session and last_session.paragraph_end is not None:
-            para_start = last_session.paragraph_end
-
-        # Split into paragraphs and find chunk boundary
-        paragraphs = split_paragraphs(segment.text)
-        total_paras = len(paragraphs)
-
-        if para_start >= total_paras:
-            para_start = 0  # fully read before — restart from beginning
-
-        running_words = 0
-        para_end = None  # None = show full article (shorter than chunk)
-        for i, para in enumerate(paragraphs[para_start:], start=para_start):
-            running_words += len(para.split())
-            if running_words >= chunk_words:
-                para_end = i + 1  # exclusive
-                break
-
-        items.append(RecommendItem(
-            content_id=content.id,
-            segment_id=segment.id,
-            title=content.title,
-            source=content.source,
-            author=content.author,
-            content_type=content.content_type,
-            estimated_time=chunk_minutes,
-            article_total_time=article_total_time,
-            segment_index=segment.segment_index,
-            total_segments=total_segments,
-            is_continuation=para_start > 0,
-            paragraph_start=para_start,
-            paragraph_end=para_end,
-        ))
-
-    if not items:
-        raise HTTPException(status_code=409, detail="None of the selected articles are ready")
-
-    return RecommendResponse(
-        session_id=uuid.uuid4(),
-        total_estimated_time=sum(item.estimated_time for item in items),
-        items=items,
-    )
+    pack = manual_pack(db, req.content_ids, req.time_budget)
+    if not pack["items"]:
+        raise HTTPException(status_code=409, detail="No selected articles fit. Try more time or fewer articles.")
+    return pack
 
 
 @router.post("/content/{content_id}/re-extract")
@@ -221,7 +93,7 @@ def re_extract_metadata(content_id: uuid.UUID, db: Session = Depends(get_db)):
     Safe to call on any ready article.
     """
     content = db.query(Content).filter(Content.id == content_id).first()
-    if not content:
+    if not content or content.is_deleted:
         raise HTTPException(status_code=404, detail="Content not found")
     if content.content_type == "pdf_report":
         raise HTTPException(status_code=400, detail="PDFs do not have extractable metadata")
@@ -254,7 +126,7 @@ def finish_content(content_id: uuid.UUID, db: Session = Depends(get_db)):
     Idempotent: calling this on an already-finished article is a no-op.
     """
     content = db.query(Content).filter(Content.id == content_id).first()
-    if not content:
+    if not content or content.is_deleted:
         raise HTTPException(status_code=404, detail="Content not found")
 
     if not content.is_finished:
@@ -273,19 +145,27 @@ def track_reading(req: TrackRequest, db: Session = Depends(get_db)):
     if not segment:
         raise HTTPException(status_code=404, detail="Segment not found")
 
+    paragraph_count = len(split_paragraphs(segment.text))
+    if req.paragraph_end is not None and req.paragraph_end > paragraph_count:
+        raise HTTPException(status_code=422, detail="Reading position exceeds segment length")
+    completed = (
+        req.completed if req.paragraph_end is None
+        else req.paragraph_end == paragraph_count
+    )
+
     # Create reading session record
     session = ReadingSession(
         segment_id=req.segment_id,
         time_spent=req.time_spent,
         words_read=req.words_read,
-        completed=req.completed,
+        completed=completed,
         ended_at=datetime.now(timezone.utc),
         paragraph_end=req.paragraph_end,
     )
     db.add(session)
 
     # Update user stats
-    user_stats = db.query(UserStats).filter(UserStats.id == 1).first()
+    user_stats = db.query(UserStats).filter(UserStats.id == 1).with_for_update().first()
     if user_stats:
         user_stats.total_words += req.words_read
         user_stats.total_time += req.time_spent

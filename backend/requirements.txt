@@ -9,12 +9,12 @@ celery[redis]
 redis
 trafilatura
 newspaper3k
+feedparser
+lxml_html_clean
 pdfplumber
-google-generativeai
 python-dotenv
 httpx
 pydantic[email]
 
 # Testing
 pytest
-pytest-asyncio

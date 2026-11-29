@@ -2,6 +2,7 @@ import NextAuth from "next-auth";
 import Resend from "next-auth/providers/resend";
 import PostgresAdapter from "@auth/pg-adapter";
 import { Pool } from "pg";
+import { authConfig, isOwner } from "@/lib/auth.config";
 
 const pool = new Pool({
     connectionString: process.env.DATABASE_URL?.trim(),
@@ -9,9 +10,8 @@ const pool = new Pool({
 });
 
 export const { handlers, signIn, signOut, auth } = NextAuth({
+    ...authConfig,
     adapter: PostgresAdapter(pool),
-    debug: true,
-    trustHost: true,
     providers: [
         Resend({
             apiKey: process.env.EMAIL_SERVER_PASSWORD,
@@ -23,16 +23,7 @@ export const { handlers, signIn, signOut, auth } = NextAuth({
         maxAge: 30 * 24 * 60 * 60, // 30 days
     },
     callbacks: {
-        async signIn({ user }) {
-            const allowedEmail = process.env.ALLOWED_EMAIL;
-            if (allowedEmail && user.email !== allowedEmail.trim()) {
-                return false;
-            }
-            return true;
-        },
+        ...authConfig.callbacks,
+        signIn: ({ user }) => isOwner(user.email),
     },
-    pages: {
-        signIn: "/auth/signin",
-    },
-    secret: process.env.NEXTAUTH_SECRET,
 });

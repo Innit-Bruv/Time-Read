@@ -15,14 +15,13 @@ if PROJECT_ROOT not in sys.path:
 load_dotenv(os.path.join(os.path.dirname(__file__), "..", "..", ".env"))
 
 # Import Base and all models so metadata is populated
-from db.database import Base  # noqa
+from db.database import DATABASE_URL, Base  # noqa
 from models.content import Content, Segment, ReadingSession, UserStats  # noqa
 
 config = context.config
 
 # Override sqlalchemy.url from environment
-database_url = os.getenv("DATABASE_URL", "postgresql://postgres:postgres@localhost:5432/timeread")
-config.set_main_option("sqlalchemy.url", database_url)
+config.set_main_option("sqlalchemy.url", DATABASE_URL.replace("%", "%%"))
 
 if config.config_file_name is not None:
     fileConfig(config.config_file_name)

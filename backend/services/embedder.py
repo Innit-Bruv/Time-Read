@@ -1,40 +1,33 @@
-"""Gemini embeddings service — generates 768-dim vectors for content."""
+"""Optional Gemini semantic ranking with 768-dimensional vectors."""
 import os
-import logging
-import google.generativeai as genai
-from dotenv import load_dotenv
 
-load_dotenv()
+import httpx
 
-logger = logging.getLogger(__name__)
-
-GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "")
-
-EMBEDDING_MODEL = "models/text-embedding-004"
+EMBEDDING_MODEL = "gemini-embedding-2"
 EMBEDDING_DIMS = 768
 
 
-def generate_embedding(text: str, model: str = EMBEDDING_MODEL) -> list[float]:
-    """Generate a 768-dimensional embedding from text.
+def gemini_request(model: str, operation: str, body: dict, *, timeout: int = 5) -> dict:
+    key = os.getenv("GEMINI_API_KEY", "").strip()
+    if not key:
+        raise ValueError("GEMINI_API_KEY is not configured")
+    response = httpx.post(
+        f"https://generativelanguage.googleapis.com/v1beta/models/{model}:{operation}",
+        headers={"x-goog-api-key": key},
+        json=body,
+        timeout=timeout,
+    )
+    response.raise_for_status()
+    return response.json()
 
-    Args:
-        text: Input text (title + first 1500 words typically).
-        model: Gemini embedding model.
 
-    Returns:
-        List of 768 floats.
-
-    Raises:
-        Exception on API failure.
-    """
-    genai.configure(api_key=GEMINI_API_KEY)
-
-    # Truncate to ~6000 words to stay within model limits
-    words = text.split()
-    if len(words) > 6000:
-        text = " ".join(words[:6000])
-
-    result = genai.embed_content(model=model, content=text)
-    embedding = result["embedding"]
-    logger.info(f"Generated embedding: {len(embedding)} dimensions")
+def generate_embedding(text: str, *, search_query: bool = False) -> list[float]:
+    prompt = f"task: search result | query: {text}" if search_query else f"title: none | text: {text}"
+    result = gemini_request(EMBEDDING_MODEL, "embedContent", {
+        "content": {"parts": [{"text": prompt}]},
+        "outputDimensionality": EMBEDDING_DIMS,
+    })
+    embedding = result["embedding"]["values"]
+    if len(embedding) != EMBEDDING_DIMS:
+        raise ValueError("Unexpected embedding dimensions")
     return embedding

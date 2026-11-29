@@ -5,25 +5,29 @@ import ArchiveList from "@/components/ArchiveList";
 import RSSFeedInput from "@/components/RSSFeedInput";
 import UrlIngestPanel from "@/components/UrlIngestPanel";
 import Reader from "@/components/Reader";
-import Link from "next/link";
-import { ArchiveItem, RecommendItem, getContentSegments } from "@/lib/api";
+import { DeskHeader } from "@/components/ReadingDesk";
+import "../reading-desk.css";
+import { getArticleReadingPlan, type ArchiveItem, type RecommendResponse } from "@/lib/api";
 
 export default function ArchivePage() {
-    const [readingItems, setReadingItems] = useState<RecommendItem[] | null>(null);
+    const [readingPlan, setReadingPlan] = useState<RecommendResponse | null>(null);
     const [loadingContentId, setLoadingContentId] = useState<string | null>(null);
     const [readError, setReadError] = useState<string | null>(null);
     const [uploadingPdf, setUploadingPdf] = useState(false);
     const [pdfMessage, setPdfMessage] = useState<{ type: "error" | "success"; text: string } | null>(null);
     const [isDragOver, setIsDragOver] = useState(false);
+    const [refreshKey, setRefreshKey] = useState(0);
+    const refresh = () => setRefreshKey((key) => key + 1);
     const fileInputRef = useRef<HTMLInputElement>(null);
 
     const handlePdfUpload = async (file: File) => {
+        if (uploadingPdf) return;
         if (!file.name.toLowerCase().endsWith(".pdf")) {
             setPdfMessage({ type: "error", text: "Only PDF files are supported" });
             return;
         }
-        if (file.size > 20 * 1024 * 1024) {
-            setPdfMessage({ type: "error", text: "PDF too large (max 20MB)" });
+        if (file.size > 4 * 1024 * 1024) {
+            setPdfMessage({ type: "error", text: "PDF uploads are limited to 4 MB. You can also save a public PDF link." });
             return;
         }
         setUploadingPdf(true);
@@ -35,7 +39,8 @@ export default function ArchivePage() {
             const res = await fetch("/api/upload-pdf", { method: "POST", body: formData });
             const data = await res.json();
             if (!res.ok) throw new Error(data.detail || "Upload failed");
-            setPdfMessage({ type: "success", text: `"${file.name}" uploaded — processing…` });
+            setPdfMessage({ type: "success", text: `"${file.name}" saved to your library.` });
+            refresh();
         } catch (err) {
             setPdfMessage({ type: "error", text: err instanceof Error ? err.message : "Upload failed" });
         } finally {
@@ -52,8 +57,7 @@ export default function ArchivePage() {
         setLoadingContentId(item.content_id);
         setReadError(null);
         try {
-            const res = await getContentSegments(item.content_id);
-            setReadingItems(res.items);
+            setReadingPlan(await getArticleReadingPlan(item.content_id));
         } catch (err: unknown) {
             setReadError(err instanceof Error ? err.message : "Failed to load content");
         } finally {
@@ -61,94 +65,65 @@ export default function ArchivePage() {
         }
     };
 
-    if (readingItems) {
+    if (readingPlan) {
         return (
             <Reader
-                items={readingItems}
-                onEndSession={() => setReadingItems(null)}
+                items={readingPlan.items}
+                resumePositions={readingPlan.resume_positions}
+                onEndSession={() => { setReadingPlan(null); refresh(); }}
             />
         );
     }
 
     return (
-        <main className="min-h-screen max-w-6xl mx-auto px-8 py-12">
-            <div className="flex items-center justify-between mb-10">
-                <div>
-                    <h1 className="text-4xl font-black tracking-tight text-[#f1f5f9] mb-2 font-display">
-                        My Archive
-                    </h1>
-                    <p className="text-accent/60">
-                        Manage and explore your curated digital library of knowledge.
-                    </p>
-                </div>
-                <Link
-                    href="/"
-                    className="text-xs uppercase tracking-[0.2em] font-medium text-accent hover:text-accent/60 transition-colors border border-accent/20 px-6 py-2 rounded-full"
-                >
-                    ← Home
-                </Link>
-            </div>
-
-            {readError && (
-                <div className="mb-6 px-4 py-3 rounded-lg border border-red-500/30 bg-red-500/10 text-red-400 text-sm">
-                    {readError}
-                    <button className="ml-4 text-red-400/60 hover:text-red-400" onClick={() => setReadError(null)}>✕</button>
-                </div>
-            )}
-
-            {/* Upload & Ingest Area */}
-            <div className="grid grid-cols-1 lg:grid-cols-3 gap-6 mb-12">
-                <div
-                    className={`lg:col-span-2 group flex flex-col items-center justify-center border-2 border-dashed rounded-xl p-8 bg-accent/5 transition-all cursor-pointer ${isDragOver ? "border-accent/60 bg-accent/10" : "border-accent/20 hover:border-accent/40"}`}
-                    onDragOver={(e) => { e.preventDefault(); setIsDragOver(true); }}
-                    onDragLeave={() => setIsDragOver(false)}
-                    onDrop={(e) => {
-                        e.preventDefault();
-                        setIsDragOver(false);
-                        const file = e.dataTransfer.files[0];
-                        if (file) handlePdfUpload(file);
-                    }}
-                    onClick={() => fileInputRef.current?.click()}
-                >
-                    <input
-                        ref={fileInputRef}
-                        type="file"
-                        accept=".pdf"
-                        className="hidden"
-                        onChange={(e) => { const file = e.target.files?.[0]; if (file) handlePdfUpload(file); }}
-                    />
-                    <div className="size-12 rounded-full bg-accent/10 flex items-center justify-center text-accent mb-4 group-hover:scale-110 transition-transform">
-                        <span className="material-symbols-outlined text-3xl">{uploadingPdf ? "hourglass_empty" : "upload_file"}</span>
+        <main className="reading-desk">
+            <div className="desk-wrap">
+                <DeskHeader inLibrary />
+                <div className="desk-intro desk-library-intro"><h1>Your library.</h1></div>
+                <div className="desk-grid">
+                    <div>
+                        {readError && (
+                            <div role="alert" className="mb-6 desk-error">
+                                {readError}{" "}
+                                <button className="desk-link" type="button" onClick={() => setReadError(null)}>Dismiss</button>
+                            </div>
+                        )}
+                        <ArchiveList refreshKey={refreshKey} onSelectItem={handleSelectItem} loadingContentId={loadingContentId} />
                     </div>
-                    <h3 className="text-lg font-bold mb-1 text-slate-100">Upload PDF Documents</h3>
-                    <p className="text-sm text-accent/50 mb-6 text-center">Drag and drop your research papers or books here to begin ingestion</p>
-                    <button
-                        disabled={uploadingPdf}
-                        className="bg-accent/10 text-accent border border-accent/20 px-6 py-2 rounded-lg text-sm font-bold hover:bg-accent/20 transition-colors disabled:opacity-40"
-                        onClick={(e) => { e.stopPropagation(); fileInputRef.current?.click(); }}
-                    >
-                        {uploadingPdf ? "Uploading…" : "Browse Local Files"}
-                    </button>
-                    {pdfMessage && (
-                        <p className={`text-xs mt-3 ${pdfMessage.type === "error" ? "text-red-400" : "text-green-400"}`}>
-                            {pdfMessage.text}
-                        </p>
-                    )}
-                </div>
-                <div className="flex flex-col gap-6 p-8 border border-accent/10 rounded-xl bg-[#0f0f0f]">
-                    <UrlIngestPanel />
+                    <aside className="desk-shelf desk-library-capture" aria-labelledby="capture-heading">
+                        <div className="desk-shelf-heading"><h2 id="capture-heading">Add to your shelf</h2></div>
+                        <div className="desk-save"><UrlIngestPanel onSaved={refresh} /></div>
+                        <section className="desk-pdf" data-dragging={isDragOver}
+                            onDragOver={(event) => { event.preventDefault(); setIsDragOver(true); }}
+                            onDragLeave={() => setIsDragOver(false)}
+                            onDrop={(event) => {
+                                event.preventDefault();
+                                setIsDragOver(false);
+                                const file = event.dataTransfer.files[0];
+                                if (file) void handlePdfUpload(file);
+                            }}>
+                            <h3 className="font-semibold">Upload a PDF</h3>
+                            <p className="mt-1 text-sm text-muted">Drop a PDF with selectable text, up to 4 MB.</p>
+                            <input ref={fileInputRef} type="file" accept=".pdf" className="hidden"
+                                aria-label="PDF file" onChange={(event) => {
+                                    const file = event.target.files?.[0];
+                                    if (file) void handlePdfUpload(file);
+                                }} />
+                            <button type="button" disabled={uploadingPdf} className="desk-link mt-3 text-sm"
+                                onClick={() => fileInputRef.current?.click()}>
+                                {uploadingPdf ? "Uploading…" : "Browse files"}
+                            </button>
+                            {pdfMessage && (
+                                <p className={`mt-3 text-sm ${pdfMessage.type === "error" ? "desk-error" : "text-accent"}`}
+                                    role={pdfMessage.type === "error" ? "alert" : "status"}>
+                                    {pdfMessage.text}
+                                </p>
+                            )}
+                        </section>
+                        <RSSFeedInput onSaved={refresh} />
+                    </aside>
                 </div>
             </div>
-
-            {/* RSS Feed Input */}
-            <div className="mb-12">
-                <RSSFeedInput />
-            </div>
-
-            <ArchiveList
-                onSelectItem={handleSelectItem}
-                loadingContentId={loadingContentId}
-            />
         </main>
     );
 }

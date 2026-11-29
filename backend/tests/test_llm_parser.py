@@ -8,9 +8,13 @@ Tests cover:
 import sys
 import os
 import json
-from unittest.mock import patch, MagicMock
+from unittest.mock import patch
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), '..'))
+
+
+def _result(text):
+    return {"candidates": [{"content": {"parts": [{"text": text}]}}]}
 
 
 class TestRegexParse:
@@ -60,10 +64,10 @@ class TestRegexParse:
         result = self.regex_parse("15 minutes")
         assert result["content_type"] is None
 
-    def test_topic_always_none_in_regex(self):
-        """Regex parser cannot extract topic — only LLM can."""
-        result = self.regex_parse("15 minutes of AI articles")
-        assert result["topic"] is None
+    def test_hours_and_topic(self):
+        result = self.regex_parse("0.5 hours about AI.")
+        assert result["topic"] == "AI"
+        assert result["time_budget"] == 30
 
     def test_returns_all_three_keys(self):
         result = self.regex_parse("20 min substack")
@@ -87,24 +91,22 @@ class TestParseQuery:
     def test_falls_back_to_regex_when_no_api_key(self):
         """With GEMINI_API_KEY unset, must use regex fallback."""
         import services.llm_parser as mod
-        with patch.object(mod, 'GEMINI_API_KEY', ''):
+        with patch.dict(os.environ, {"GEMINI_API_KEY": ""}):
             result = mod.parse_query("15 minutes of substack")
         assert result["time_budget"] == 15
         assert result["content_type"] == "substack"
 
     def test_uses_llm_when_api_key_present(self):
         """With an API key, parse_query should call _llm_parse."""
-        mock_response = MagicMock()
-        mock_response.text = json.dumps({
+        text = json.dumps({
             "time_budget": 20,
             "topic": "artificial intelligence",
             "content_type": "article",
         })
 
         import services.llm_parser as mod
-        with patch.object(mod, 'GEMINI_API_KEY', 'AIza-fake'), \
-             patch('services.llm_parser.genai') as mock_genai:
-            mock_genai.GenerativeModel.return_value.generate_content.return_value = mock_response
+        with patch.dict(os.environ, {"GEMINI_API_KEY": "fake"}), \
+             patch.object(mod, "gemini_request", return_value=_result(text)):
             result = mod.parse_query("20 minutes of AI articles")
 
         assert result["time_budget"] == 20
@@ -113,13 +115,11 @@ class TestParseQuery:
 
     def test_llm_json_parse_failure_falls_back_to_regex(self):
         """If LLM returns non-JSON, regex fallback is used."""
-        mock_response = MagicMock()
-        mock_response.text = "not valid json at all"
+        text = "not valid json at all"
 
         import services.llm_parser as mod
-        with patch.object(mod, 'GEMINI_API_KEY', 'AIza-fake'), \
-             patch('services.llm_parser.genai') as mock_genai:
-            mock_genai.GenerativeModel.return_value.generate_content.return_value = mock_response
+        with patch.dict(os.environ, {"GEMINI_API_KEY": "fake"}), \
+             patch.object(mod, "gemini_request", return_value=_result(text)):
             result = mod.parse_query("30 minutes of substack")
 
         # Should fall back to regex
@@ -129,22 +129,19 @@ class TestParseQuery:
     def test_llm_exception_falls_back_to_regex(self):
         """If LLM call raises, regex fallback is used."""
         import services.llm_parser as mod
-        with patch.object(mod, 'GEMINI_API_KEY', 'AIza-fake'), \
-             patch('services.llm_parser.genai') as mock_genai:
-            mock_genai.GenerativeModel.return_value.generate_content.side_effect = Exception("timeout")
+        with patch.dict(os.environ, {"GEMINI_API_KEY": "fake"}), \
+             patch.object(mod, "gemini_request", side_effect=TimeoutError):
             result = mod.parse_query("10 min")
 
         assert result["time_budget"] == 10
 
     def test_llm_strips_markdown_code_fences(self):
         """Gemini sometimes wraps JSON in ```json ... ``` — should still parse."""
-        mock_response = MagicMock()
-        mock_response.text = '```json\n{"time_budget": 15, "topic": "Python", "content_type": null}\n```'
+        text = '```json\n{"time_budget": 15, "topic": "Python", "content_type": null}\n```'
 
         import services.llm_parser as mod
-        with patch.object(mod, 'GEMINI_API_KEY', 'AIza-fake'), \
-             patch('services.llm_parser.genai') as mock_genai:
-            mock_genai.GenerativeModel.return_value.generate_content.return_value = mock_response
+        with patch.dict(os.environ, {"GEMINI_API_KEY": "fake"}), \
+             patch.object(mod, "gemini_request", return_value=_result(text)):
             result = mod.parse_query("15 minutes of Python")
 
         assert result["time_budget"] == 15

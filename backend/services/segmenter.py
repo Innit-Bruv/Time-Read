@@ -2,20 +2,9 @@
 
 Constraint: Never split mid-sentence. Always break on paragraph boundaries.
 """
-import re
+from services.text_utils import DISPLAY_WPM, count_words
 
-DISPLAY_WPM = 200  # fixed — all time calculations use this, never user_stats
-SEGMENT_MINUTES = 6  # target segment length in minutes
-
-
-def _strip_markdown(text: str) -> int:
-    """Strip Markdown syntax characters before counting words.
-
-    Prevents bold/italic markers, headers, image syntax, etc. from inflating
-    word counts when segments contain Markdown-formatted text.
-    """
-    clean = re.sub(r'[#*_!>`\[\]()\-]', '', text)
-    return len(clean.split())
+SEGMENT_MINUTES = 6
 
 
 def segment_content(text: str, reading_speed: int = DISPLAY_WPM) -> list[dict]:
@@ -43,7 +32,7 @@ def segment_content(text: str, reading_speed: int = DISPLAY_WPM) -> list[dict]:
         if not para:
             continue
 
-        para_words = _strip_markdown(para)
+        para_words = count_words(para)
 
         if current_words + para_words > words_per_segment and current_chunk:
             # Close current segment
@@ -64,7 +53,7 @@ def segment_content(text: str, reading_speed: int = DISPLAY_WPM) -> list[dict]:
 def _build_segment(paragraphs: list[str], _reading_speed: int, index: int) -> dict:
     """Build a segment dict from a list of paragraphs."""
     text = "\n\n".join(paragraphs)
-    word_count = _strip_markdown(text)
+    word_count = count_words(text)
     estimated_time = round(word_count / DISPLAY_WPM, 2)
 
     return {

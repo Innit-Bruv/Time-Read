@@ -9,6 +9,7 @@ from dotenv import load_dotenv
 load_dotenv()
 
 from routers import ingest, recommend, archive, session, content  # noqa
+from auth import INTERNAL_API_SECRET
 
 logger = logging.getLogger(__name__)
 
@@ -18,20 +19,17 @@ DEFAULT_SECRET = "dev-secret-change-me"
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     """Validate critical env vars at startup — fail fast in production."""
-    env = os.getenv("ENV", "development")
-    secret = os.getenv("INTERNAL_API_SECRET", DEFAULT_SECRET)
+    env = os.getenv("ENV", "production")
+    secret = INTERNAL_API_SECRET
 
-    if secret == DEFAULT_SECRET and env != "development":
+    if (not secret or secret == DEFAULT_SECRET) and env != "development":
         raise RuntimeError(
             "INTERNAL_API_SECRET is set to the default dev value in a non-development "
             "environment. Set a strong secret in your environment variables."
         )
 
     if not os.getenv("GEMINI_API_KEY"):
-        logger.warning(
-            "GEMINI_API_KEY is not set — embedding and LLM features will fail. "
-            "Set GEMINI_API_KEY in your environment."
-        )
+        logger.info("Using local topic ranking and query parsing.")
 
     if secret == DEFAULT_SECRET:
         logger.warning(

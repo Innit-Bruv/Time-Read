@@ -27,8 +27,8 @@ class TestFetchAndExtract:
     def test_raises_extraction_error_on_http_failure(self):
         import httpx
         from services.extractor import fetch_and_extract
-        with patch('httpx.get') as mock_get:
-            mock_get.side_effect = httpx.HTTPError("connection refused")
+        with patch('services.extractor.fetch_public') as mock_get:
+            mock_get.side_effect = ExtractionError("fetch_failed: connection refused")
             try:
                 fetch_and_extract("https://example.com/article", "article")
                 assert False, "Should have raised ExtractionError"
@@ -38,10 +38,9 @@ class TestFetchAndExtract:
     def test_raises_extraction_error_on_http_status_error(self):
         import httpx
         from services.extractor import fetch_and_extract
-        with patch('httpx.get') as mock_get:
+        with patch('services.extractor.fetch_public') as mock_get:
             mock_response = MagicMock()
-            mock_response.raise_for_status.side_effect = httpx.HTTPError("404 Not Found")
-            mock_get.return_value = mock_response
+            mock_get.side_effect = ExtractionError("fetch_failed: 404 Not Found")
             try:
                 fetch_and_extract("https://example.com/article", "article")
                 assert False, "Should have raised ExtractionError"
@@ -72,7 +71,7 @@ class TestFetchAndExtract:
 
         long_text = "This is meaningful text content for a test. " * 15  # >100 words
 
-        with patch('httpx.get', return_value=mock_response), \
+        with patch('services.extractor.fetch_public', return_value=mock_response), \
              patch('trafilatura.extract', return_value=long_text):
             result = fetch_and_extract("https://example.com/article", "article")
 
@@ -95,7 +94,7 @@ class TestFetchAndExtract:
         mock_article.title = "Newspaper Title"
         mock_article.authors = ["Jane Doe"]
 
-        with patch('httpx.get', return_value=mock_response), \
+        with patch('services.extractor.fetch_public', return_value=mock_response), \
              patch('trafilatura.extract', return_value=None), \
              patch('newspaper.Article', return_value=mock_article):
             result = fetch_and_extract("https://example.com/article", "article")
@@ -110,8 +109,9 @@ class TestFetchAndExtract:
         mock_response = MagicMock()
         mock_response.raise_for_status = MagicMock()
         mock_response.text = "<html></html>"
+        mock_response.json.side_effect = ValueError("not JSON")
 
-        with patch('httpx.get', return_value=mock_response), \
+        with patch('services.extractor.fetch_public', return_value=mock_response), \
              patch('trafilatura.extract', return_value=None), \
              patch('services.extractor._extract_newspaper', return_value=None):
             try:
@@ -137,18 +137,22 @@ class TestExtractTwitter:
 
         def fake_get(url, **kwargs):
             captured_urls.append(url)
+            if "api.fxtwitter.com" in url:
+                from services.extractor import ExtractionError
+                raise ExtractionError("unavailable")
             return mock_response
 
-        with patch('httpx.get', side_effect=fake_get), \
+        with patch('services.extractor.fetch_public', side_effect=fake_get), \
              patch('trafilatura.extract', return_value=long_text):
             try:
                 fetch_and_extract("https://x.com/user/status/123456789", "twitter_thread")
             except Exception:
                 pass
 
-        assert len(captured_urls) == 1
-        assert "fxtwitter.com" in captured_urls[0], f"Expected fxtwitter.com, got {captured_urls[0]}"
-        assert "x.com" not in captured_urls[0]
+        assert captured_urls == [
+            "https://api.fxtwitter.com/2/thread/123456789",
+            "https://fxtwitter.com/user/status/123456789",
+        ]
 
     def test_rewrites_twitter_com_to_fxtwitter(self):
         """twitter.com URLs are also rewritten to fxtwitter.com."""
@@ -158,15 +162,19 @@ class TestExtractTwitter:
         mock_response = MagicMock()
         mock_response.raise_for_status = MagicMock()
         mock_response.text = "<html><body>thread</body></html>"
+        mock_response.json.side_effect = ValueError("not JSON")
 
         long_text = "A Twitter thread. " * 15
         captured_urls = []
 
         def fake_get(url, **kwargs):
             captured_urls.append(url)
+            if "api.fxtwitter.com" in url:
+                from services.extractor import ExtractionError
+                raise ExtractionError("unavailable")
             return mock_response
 
-        with patch('httpx.get', side_effect=fake_get), \
+        with patch('services.extractor.fetch_public', side_effect=fake_get), \
              patch('trafilatura.extract', return_value=long_text):
             try:
                 fetch_and_extract("https://twitter.com/user/status/123", "twitter_thread")
@@ -182,14 +190,33 @@ class TestExtractTwitter:
         mock_response = MagicMock()
         mock_response.raise_for_status = MagicMock()
         mock_response.text = "<html><body>thread</body></html>"
+        mock_response.json.side_effect = ValueError("not JSON")
 
         long_text = "Thread content here. " * 10
 
-        with patch('httpx.get', return_value=mock_response), \
+        with patch('services.extractor.fetch_public', return_value=mock_response), \
              patch('trafilatura.extract', return_value=long_text):
             result = fetch_and_extract("https://x.com/user/status/123", "twitter_thread")
 
         assert result["source"] == "x.com"
+
+    def test_structured_thread_contains_only_the_author_in_post_order(self):
+        import httpx
+        from services.extractor import fetch_and_extract
+
+        author = {"id": "owner", "name": "Thread Author"}
+        focal = {"id": "2", "author": author, "text": "Second post"}
+        payload = {
+            "status": focal,
+            "thread": [focal, {"id": "3", "author": {"id": "other"}, "text": "Reply"},
+                       {"id": "1", "author": author, "text": "First post"}],
+        }
+        with patch("services.extractor.fetch_public", return_value=httpx.Response(200, json=payload)) as fetch:
+            result = fetch_and_extract("https://x.com/owner/status/2", "twitter_thread")
+        fetch.assert_called_once_with("https://api.fxtwitter.com/2/thread/2")
+        assert result["clean_text"] == "First post\n\nSecond post"
+        assert result["author"] == "Thread Author"
+        assert result["word_count"] == 4
 
     def test_twitter_raises_extraction_error_on_empty_content(self):
         """ExtractionError raised when fxtwitter returns no usable content."""
@@ -198,8 +225,9 @@ class TestExtractTwitter:
         mock_response = MagicMock()
         mock_response.raise_for_status = MagicMock()
         mock_response.text = "<html></html>"
+        mock_response.json.side_effect = ValueError("not JSON")
 
-        with patch('httpx.get', return_value=mock_response), \
+        with patch('services.extractor.fetch_public', return_value=mock_response), \
              patch('trafilatura.extract', return_value=None), \
              patch('services.extractor._extract_newspaper', return_value=None):
             try:
@@ -210,56 +238,6 @@ class TestExtractTwitter:
 
 
 class TestExtractPdfTempfileCleanup:
-    def test_tempfile_deleted_on_success(self):
-        """Temporary PDF file must be deleted even after successful extraction."""
-        import httpx
-        from services.extractor import _extract_pdf
-
-        mock_response = MagicMock()
-        mock_response.raise_for_status = MagicMock()
-        mock_response.content = b"%PDF fake content"
-        mock_response.__len__ = lambda self: len(self.content)
-
-        deleted_paths = []
-
-        mock_pdf = MagicMock()
-        mock_pdf.__enter__ = MagicMock(return_value=mock_pdf)
-        mock_pdf.__exit__ = MagicMock(return_value=False)
-        mock_page = MagicMock()
-        mock_page.extract_text.return_value = "word " * 200
-        mock_pdf.pages = [mock_page]
-
-        with patch('httpx.get', return_value=mock_response), \
-             patch('pdfplumber.open', return_value=mock_pdf), \
-             patch('os.unlink', side_effect=lambda p: deleted_paths.append(p)):
-            try:
-                _extract_pdf("https://example.com/doc.pdf")
-            except Exception:
-                pass
-
-        assert len(deleted_paths) == 1, "os.unlink should be called exactly once"
-
-    def test_tempfile_deleted_on_exception(self):
-        """Temporary PDF file must be deleted even when pdfplumber raises."""
-        import httpx
-        from services.extractor import _extract_pdf
-
-        mock_response = MagicMock()
-        mock_response.raise_for_status = MagicMock()
-        mock_response.content = b"%PDF fake content"
-
-        deleted_paths = []
-
-        with patch('httpx.get', return_value=mock_response), \
-             patch('pdfplumber.open', side_effect=RuntimeError("corrupt PDF")), \
-             patch('os.unlink', side_effect=lambda p: deleted_paths.append(p)):
-            try:
-                _extract_pdf("https://example.com/doc.pdf")
-            except Exception:
-                pass
-
-        assert len(deleted_paths) == 1, "os.unlink should be called even after exception"
-
     def test_raises_extraction_error_on_pdf_too_large(self):
         import httpx
         from services.extractor import _extract_pdf, ExtractionError
@@ -269,7 +247,7 @@ class TestExtractPdfTempfileCleanup:
         # 21MB — exceeds 20MB limit
         mock_response.content = b"x" * (21 * 1024 * 1024)
 
-        with patch('httpx.get', return_value=mock_response):
+        with patch('services.extractor.fetch_public', return_value=mock_response):
             try:
                 _extract_pdf("https://example.com/huge.pdf")
                 assert False, "Should have raised ExtractionError"
@@ -291,9 +269,8 @@ class TestExtractPdfTempfileCleanup:
         mock_page.extract_text.return_value = "just a few words"  # < 100 words
         mock_pdf.pages = [mock_page]
 
-        with patch('httpx.get', return_value=mock_response), \
-             patch('pdfplumber.open', return_value=mock_pdf), \
-             patch('os.unlink'):
+        with patch('services.extractor.fetch_public', return_value=mock_response), \
+             patch('pdfplumber.open', return_value=mock_pdf):
             try:
                 _extract_pdf("https://example.com/tiny.pdf")
                 assert False, "Should have raised ExtractionError"
@@ -328,6 +305,12 @@ class TestCoverImageAndPublishDate:
         result = self._run_trafilatura({"title": "T", "author": "A"})
         assert result is not None
         assert result["cover_image"] is None
+
+    def test_reader_retains_publisher_link(self):
+        body = "See the [original study](https://example.com/study) for more."
+        result = self._run_trafilatura({"title": "T"}, text=body)
+        assert result["clean_text"] == body
+        assert result["word_count"] == 6
 
     def test_publish_date_parsed_to_utc_datetime(self):
         """publish_date is a timezone-aware UTC datetime when a valid date is present."""

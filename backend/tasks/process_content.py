@@ -1,152 +1,88 @@
-"""Celery app configuration and content processing task."""
-import os
+"""Process queued URLs and persist their readable excerpts."""
 import logging
-from celery import Celery
-from dotenv import load_dotenv
+import os
+import uuid
 
-load_dotenv()
+from celery import Celery
+from sqlalchemy.orm import Session
+
+from db.database import SessionLocal
+from models.content import Content, Segment
+from services.embedder import EMBEDDING_MODEL, generate_embedding
+from services.extractor import ExtractionError, fetch_and_extract
+from services.segmenter import segment_content
+from services.text_utils import DISPLAY_WPM
 
 logger = logging.getLogger(__name__)
-
 REDIS_URL = os.getenv("REDIS_URL", "redis://localhost:6379")
-
-celery_app = Celery(
-    "timeread",
-    broker=REDIS_URL,
-    backend=REDIS_URL,
-)
-
+celery_app = Celery("timeread", broker=REDIS_URL)
 celery_app.conf.update(
-    task_serializer="json",
-    result_serializer="json",
-    accept_content=["json"],
-    timezone="UTC",
-    enable_utc=True,
     task_acks_late=True,
     task_reject_on_worker_lost=True,
+    task_ignore_result=True,
+    broker_connection_timeout=2,
+    broker_transport_options={"socket_connect_timeout": 2, "socket_timeout": 2},
 )
+
+
+def store_extraction(db: Session, content: Content, result: dict) -> None:
+    """Store text and segments in the caller's transaction."""
+    segments = segment_content(result["clean_text"])
+    if not segments or not sum(segment["word_count"] for segment in segments):
+        raise ExtractionError("extraction_failed: no readable text")
+
+    content.clean_text = result["clean_text"]
+    content.word_count = sum(segment["word_count"] for segment in segments)
+    content.estimated_time = round(content.word_count / DISPLAY_WPM, 3)
+    for field in ("title", "author", "source", "cover_image", "publish_date"):
+        if result.get(field):
+            setattr(content, field, result[field])
+
+    db.query(Segment).filter(Segment.content_id == content.id).delete()
+    for segment in segments:
+        db.add(Segment(content_id=content.id, **segment))
+
+    content.embedding = None
+    if os.getenv("GEMINI_API_KEY", "").strip():
+        try:
+            excerpt = " ".join(content.clean_text.split()[:1200])
+            content.embedding = generate_embedding(f"{content.title}\\n\\n{excerpt}")
+            content.embedding_model = EMBEDDING_MODEL
+        except Exception:
+            logger.warning("Embedding unavailable for %s", content.id, exc_info=True)
+
+    content.status = "ready"
+    content.error_message = None
 
 
 def run_pipeline(content_id: str) -> None:
-    """Execute the full ingestion pipeline synchronously.
-
-    fetch_and_extract → segment → embed → store
-
-    Called directly by the Celery task body and by the synchronous fallback
-    in the ingest router when Celery/Redis is unavailable. Does not depend on
-    any Celery runtime context (no self.retry, no task binding).
-    """
-    from db.database import SessionLocal
-    from models.content import Content, Segment
-    from services.extractor import fetch_and_extract, ExtractionError
-    from services.segmenter import segment_content
-    from services.embedder import generate_embedding
-
-    db = SessionLocal()
-    try:
-        content = db.query(Content).filter(Content.id == content_id).first()
-        if not content:
-            logger.error(f"Content {content_id} not found")
+    with SessionLocal() as db:
+        content = db.query(Content).filter(Content.id == uuid.UUID(content_id)).with_for_update().first()
+        if not content or content.status not in {"pending", "processing"}:
             return
-
-        # Mark as processing
-        content.status = "processing"
-        db.commit()
-
-        # Step 1: Extract
         try:
             result = fetch_and_extract(content.url, content.content_type)
-        except ExtractionError as e:
+            store_extraction(db, content, result)
+        except ExtractionError as exc:
             content.status = "failed"
-            content.error_message = str(e)
-            db.commit()
-            return
-
-        # Update content with extracted data
-        content.clean_text = result["clean_text"]
-        content.word_count = result["word_count"]
-        if result.get("title"):
-            content.title = result["title"]
-        if result.get("author"):
-            content.author = result["author"]
-        if result.get("source"):
-            content.source = result["source"]
-        if result.get("cover_image"):
-            content.cover_image = result["cover_image"]
-        if result.get("publish_date"):
-            content.publish_date = result["publish_date"]
-
-        # Step 2: Calculate estimated reading time (fixed 200 WPM — matches display)
-        content.estimated_time = round(content.word_count / 200, 2)
-
-        # Step 3: Segment
-        segments_data = segment_content(result["clean_text"])
-
-        # Clear old segments if re-processing
-        db.query(Segment).filter(Segment.content_id == content.id).delete()
-
-        for seg_data in segments_data:
-            segment = Segment(
-                content_id=content.id,
-                segment_index=seg_data["segment_index"],
-                text=seg_data["text"],
-                word_count=seg_data["word_count"],
-                estimated_time=seg_data["estimated_time"],
-            )
-            db.add(segment)
-
-        # Step 5: Generate embedding (title + first 1500 words)
-        embed_text = f"{content.title}\n\n{' '.join(result['clean_text'].split()[:1500])}"
-        try:
-            embedding = generate_embedding(embed_text)
-            content.embedding = embedding
-        except Exception as e:
-            logger.warning(f"Embedding failed for {content_id}: {e}")
-            # Non-fatal — content still usable without embedding
-
-        # Mark as ready
-        content.status = "ready"
+            content.error_message = str(exc)
         db.commit()
-        logger.info(
-            f"Content {content_id} processed: {content.word_count} words, "
-            f"{len(segments_data)} segments"
-        )
-
-    except Exception:
-        logger.exception(f"Pipeline failed for {content_id}")
-        raise
-    finally:
-        db.close()
 
 
-@celery_app.task(bind=True, max_retries=3, default_retry_delay=10)
-def process_content_task(self, content_id: str):
-    """Celery task wrapper around run_pipeline. Retries up to 3× with
-    exponential backoff. Only marks content as 'failed' on the final attempt.
-    """
-    from db.database import SessionLocal
-    from models.content import Content
+def mark_failed(content_id: str, detail: str = "Processing failed. Save this URL again to retry.") -> None:
+    with SessionLocal() as db:
+        content = db.query(Content).filter(Content.id == uuid.UUID(content_id)).with_for_update().first()
+        if content and content.status in {"pending", "processing"}:
+            content.status = "failed"
+            content.error_message = detail
+            db.commit()
 
+
+@celery_app.task(bind=True, max_retries=3)
+def process_content_task(self, content_id: str) -> None:
     try:
         run_pipeline(content_id)
-    except Exception as e:
-        is_final_retry = self.request.retries >= self.max_retries
-        if is_final_retry:
-            db = SessionLocal()
-            try:
-                content = db.query(Content).filter(Content.id == content_id).first()
-                if content:
-                    content.status = "failed"
-                    content.error_message = f"processing_error: {str(e)}"
-                    db.commit()
-            except Exception:
-                pass
-            finally:
-                db.close()
-        else:
-            logger.warning(
-                f"Content {content_id} processing attempt "
-                f"{self.request.retries + 1}/{self.max_retries} failed, retrying"
-            )
-
-        raise self.retry(exc=e, countdown=10 * (2 ** self.request.retries))
+    except Exception as exc:
+        if self.request.retries >= self.max_retries:
+            mark_failed(content_id)
+        raise self.retry(exc=exc, countdown=10 * (2 ** self.request.retries))

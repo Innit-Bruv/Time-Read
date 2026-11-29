@@ -1,121 +1,55 @@
-"""Recommend router — POST /recommend."""
-import uuid
+"""Reading recommendations and the custom pack picker."""
 from fastapi import APIRouter, Depends, HTTPException
+from pydantic import TypeAdapter, ValidationError
 from sqlalchemy.orm import Session
 
 from auth import verify_api_key
 from db.database import get_db
-from models.schemas import RecommendRequest, RecommendResponse, RecommendItem, AutoPackRequest
-from services.recommender import generate_pack, auto_pack
+from models.schemas import (
+    AutoPackRequest, BriefingRequest, BriefingResponse, RecommendRequest, RecommendResponse, TimeBudget,
+)
+from services.briefing import build_briefing
 from services.llm_parser import parse_query
+from services.recommender import auto_pack, generate_pack
 
 router = APIRouter(dependencies=[Depends(verify_api_key)])
+budget_validator = TypeAdapter(TimeBudget)
 
 
 @router.post("/recommend", response_model=RecommendResponse)
 def recommend(req: RecommendRequest, db: Session = Depends(get_db)):
-    """Generate a reading pack fitting the time budget.
-    
-    At minimum `query` OR `time_budget` must be present.
-    """
-    time_budget = req.time_budget
-    topic = req.topic
-    content_type = req.content_type
-
-    # If query provided and time_budget is missing, parse it
+    """List candidates for a custom reading pack."""
+    time_budget, topic, content_type = req.time_budget, req.topic, req.content_type
     if req.query and time_budget is None:
         parsed = parse_query(req.query)
-        time_budget = parsed.get("time_budget")
-        if not topic:
-            topic = parsed.get("topic")
-        if not content_type:
-            content_type = parsed.get("content_type")
-
+        try:
+            time_budget = budget_validator.validate_python(parsed.get("time_budget"))
+        except ValidationError:
+            raise HTTPException(status_code=422, detail="Enter a positive reading time") from None
+        topic = topic or parsed.get("topic")
+        content_type = content_type or parsed.get("content_type")
     if time_budget is None:
-        raise HTTPException(status_code=422, detail="Could not parse time from query")
+        raise HTTPException(status_code=422, detail="Enter a reading time")
 
-    # Generate the reading pack
-    pack = generate_pack(
-        db=db,
-        time_budget=time_budget,
-        topic=topic,
-        content_type=content_type,
-    )
-
+    pack = generate_pack(db, time_budget, topic, content_type)
     if not pack["items"]:
-        raise HTTPException(
-            status_code=404,
-            detail="Nothing matches that time window. Try a longer session.",
-        )
-
-    # Convert to response model
-    items = [
-        RecommendItem(
-            content_id=uuid.UUID(item["content_id"]),
-            segment_id=uuid.UUID(item["segment_id"]),
-            title=item["title"],
-            source=item["source"],
-            author=item["author"],
-            content_type=item["content_type"],
-            estimated_time=item["estimated_time"],
-            article_total_time=item.get("article_total_time", 0),
-            segment_index=item["segment_index"],
-            total_segments=item["total_segments"],
-            is_continuation=item["is_continuation"],
-            paragraph_start=item.get("paragraph_start", 0),
-            paragraph_end=item.get("paragraph_end"),
-        )
-        for item in pack["items"]
-    ]
-
-    return RecommendResponse(
-        session_id=uuid.UUID(pack["session_id"]),
-        total_estimated_time=pack["total_estimated_time"],
-        items=items,
-    )
+        raise HTTPException(status_code=404, detail="No unread items match these preferences.")
+    return pack
 
 
 @router.post("/recommend/auto-pack", response_model=RecommendResponse)
 def recommend_auto_pack(req: AutoPackRequest, db: Session = Depends(get_db)):
-    """Generate a time-fitted reading pack automatically — no user selection required.
-
-    Greedily fills the budget with highest-priority articles, slicing the last
-    article to fit exactly. Returns the same shape as /recommend.
-    """
-    pack = auto_pack(
-        db=db,
-        time_budget=req.time_budget,
-        topic=req.topic,
-        content_type=req.content_type,
-    )
-
+    """Build an automatic reading plan within the requested time."""
+    pack = auto_pack(db, req.time_budget, req.topic, req.content_type)
     if not pack["items"]:
-        raise HTTPException(
-            status_code=404,
-            detail="Nothing matches that time window. Try a longer session.",
-        )
+        raise HTTPException(status_code=404, detail="No unread items fit. Try more time or change your preferences.")
+    return pack
 
-    items = [
-        RecommendItem(
-            content_id=uuid.UUID(item["content_id"]),
-            segment_id=uuid.UUID(item["segment_id"]),
-            title=item["title"],
-            source=item["source"],
-            author=item["author"],
-            content_type=item["content_type"],
-            estimated_time=item["estimated_time"],
-            article_total_time=item.get("article_total_time"),
-            segment_index=item["segment_index"],
-            total_segments=item["total_segments"],
-            is_continuation=item["is_continuation"],
-            paragraph_start=item.get("paragraph_start", 0),
-            paragraph_end=item.get("paragraph_end"),
-        )
-        for item in pack["items"]
-    ]
 
-    return RecommendResponse(
-        session_id=uuid.UUID(pack["session_id"]),
-        total_estimated_time=pack["total_estimated_time"],
-        items=items,
-    )
+@router.post("/recommend/briefing", response_model=BriefingResponse)
+def recommend_briefing(req: BriefingRequest, db: Session = Depends(get_db)):
+    """Build a timed edition from saved unread passages."""
+    briefing = build_briefing(db, req)
+    if not briefing.entries:
+        raise HTTPException(status_code=404, detail="No unread passages match. Try another topic or save more reads.")
+    return briefing

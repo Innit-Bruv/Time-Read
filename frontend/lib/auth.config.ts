@@ -1,18 +1,18 @@
 import type { NextAuthConfig } from "next-auth";
 
-/**
- * Lightweight auth config for Edge middleware.
- * No database adapter — just JWT verification.
- * The full config (with adapter + Resend provider) lives in auth.ts.
- */
+export function isOwner(email?: string | null) {
+    const allowed = process.env.ALLOWED_EMAIL?.trim().toLowerCase();
+    return !!allowed && email?.trim().toLowerCase() === allowed;
+}
+
 export const authConfig: NextAuthConfig = {
     providers: [],
-    pages: {
-        signIn: "/auth/signin",
-    },
+    pages: { signIn: "/auth/signin" },
+    secret: process.env.NEXTAUTH_SECRET?.trim() || process.env.AUTH_SECRET?.trim(),
+    trustHost: true,
     callbacks: {
         authorized({ auth }) {
-            return !!auth?.user;
+            return isOwner(auth?.user?.email);
         },
     },
 };

@@ -1,6 +1,7 @@
 "use client";
 
 import { RecommendItem } from "@/lib/api";
+import { formatReadingTime } from "@/lib/utils";
 
 interface PackTimelineProps {
     items: RecommendItem[];
@@ -8,6 +9,7 @@ interface PackTimelineProps {
     targetMinutes: number;
     onCustomize: () => void;
     onStartReading: () => void;
+    customizing?: boolean;
 }
 
 function contentTypeLabel(type: string): string {
@@ -27,6 +29,7 @@ export default function PackTimeline({
     targetMinutes,
     onCustomize,
     onStartReading,
+    customizing,
 }: PackTimelineProps) {
     const isOnTarget = Math.abs(totalMinutes - targetMinutes) <= 0.5;
 
@@ -42,7 +45,7 @@ export default function PackTimeline({
                         className="text-2xl font-serif italic"
                         style={{ color: isOnTarget ? "var(--accent)" : "var(--warning, #d4a017)" }}
                     >
-                        {totalMinutes} min
+                        {formatReadingTime(totalMinutes)}
                     </span>
                     <span className="text-xs text-accent/40">selected</span>
                 </div>
@@ -89,7 +92,7 @@ export default function PackTimeline({
 
                         {/* Time */}
                         <span className="text-xs font-mono text-accent/60 shrink-0 pt-0.5">
-                            {item.estimated_time}m
+                            {formatReadingTime(item.estimated_time)}
                         </span>
                     </div>
                 ))}
@@ -100,14 +103,16 @@ export default function PackTimeline({
                 <button
                     className="w-full flex items-center justify-center gap-3 px-10 py-5 bg-transparent border-2 border-accent/30 rounded-full text-accent hover:bg-accent hover:text-[#0f0f0f] transition-all duration-500 font-bold uppercase tracking-[0.25em] text-sm"
                     onClick={onStartReading}
+                    disabled={customizing}
                 >
                     Start Reading →
                 </button>
                 <button
                     className="btn-ghost w-full text-xs"
                     onClick={onCustomize}
+                    disabled={customizing}
                 >
-                    Customize pack
+                    {customizing ? "Loading library…" : "Customize pack"}
                 </button>
             </div>
 

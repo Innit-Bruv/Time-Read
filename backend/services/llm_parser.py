@@ -1,20 +1,15 @@
 """LLM query parser — converts natural language to structured params.
 
-Uses gemini-2.0-flash-lite with regex fallback per PRD Section 12.
+Uses an optional Gemini parser with a local fallback.
 """
 import os
 import re
 import json
 import logging
 from typing import Optional
-import google.generativeai as genai
-from dotenv import load_dotenv
-
-load_dotenv()
+from services.embedder import gemini_request
 
 logger = logging.getLogger(__name__)
-
-GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "")
 
 SYSTEM_PROMPT = """You are a query parser for a reading app.
 Extract time_budget (minutes), topic, and content_type from the user's message.
@@ -35,7 +30,7 @@ def parse_query(query: str) -> dict:
         dict with keys: time_budget, topic, content_type (any can be None)
     """
     # Try LLM first
-    if GEMINI_API_KEY:
+    if os.getenv("GEMINI_API_KEY", "").strip():
         try:
             result = _llm_parse(query)
             if result:
@@ -49,12 +44,12 @@ def parse_query(query: str) -> dict:
 
 def _llm_parse(query: str) -> Optional[dict]:
     """Parse using Gemini."""
-    genai.configure(api_key=GEMINI_API_KEY)
-    model = genai.GenerativeModel("gemini-2.0-flash-lite")
-
-    prompt = f"{SYSTEM_PROMPT}\n\nUser: {query}"
-    response = model.generate_content(prompt)
-    raw = response.text.strip()
+    response = gemini_request("gemini-3.1-flash-lite", "generateContent", {
+        "systemInstruction": {"parts": [{"text": SYSTEM_PROMPT}]},
+        "contents": [{"parts": [{"text": query}]}],
+        "generationConfig": {"responseMimeType": "application/json"},
+    })
+    raw = response["candidates"][0]["content"]["parts"][0]["text"].strip()
 
     # Strip markdown code fences if present
     if raw.startswith("```"):
@@ -64,10 +59,17 @@ def _llm_parse(query: str) -> Optional[dict]:
     # Try to parse JSON
     try:
         parsed = json.loads(raw)
+        budget = parsed.get("time_budget")
+        if not isinstance(budget, (int, float)) or isinstance(budget, bool) or not 0.005 <= budget <= 1440:
+            return None
+        topic = parsed.get("topic")
+        content_type = parsed.get("content_type")
         return {
-            "time_budget": parsed.get("time_budget"),
-            "topic": parsed.get("topic"),
-            "content_type": parsed.get("content_type"),
+            "time_budget": budget,
+            "topic": topic if isinstance(topic, str) else None,
+            "content_type": content_type if content_type in (
+                "twitter_thread", "substack", "article", "pdf_report", "research_paper",
+            ) else None,
         }
     except json.JSONDecodeError:
         logger.warning(f"LLM returned invalid JSON: {raw}")
@@ -76,9 +78,12 @@ def _llm_parse(query: str) -> Optional[dict]:
 
 def regex_parse(query: str) -> dict:
     """Regex-based fallback parser per PRD Section 12."""
-    # Extract time
-    time_match = re.search(r'(\d+)\s*(min|minute|minutes|m\b)', query, re.IGNORECASE)
-    time_budget = int(time_match.group(1)) if time_match else None
+    time_match = re.search(r"(\d+(?:\.\d+)?)\s*(minutes?|mins?|m|hours?|hrs?|h)\b", query, re.IGNORECASE)
+    time_budget = None
+    if time_match:
+        time_budget = float(time_match[1])
+        if time_match[2].lower().startswith("h"):
+            time_budget *= 60
 
     # Extract content type
     content_type = None
@@ -89,8 +94,9 @@ def regex_parse(query: str) -> dict:
     elif re.search(r'pdf|paper|report', query, re.IGNORECASE):
         content_type = 'pdf_report'
 
+    topic_match = re.search(r"\b(?:about|on)\s+(.+?)\s*[.!?]*$", query, re.IGNORECASE)
     return {
         "time_budget": time_budget,
-        "topic": None,
+        "topic": topic_match[1].strip() if topic_match else None,
         "content_type": content_type,
     }

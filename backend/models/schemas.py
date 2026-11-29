@@ -1,14 +1,25 @@
 """Pydantic schemas for API request/response validation."""
 import uuid
 from datetime import datetime
-from typing import Optional
-from pydantic import BaseModel, HttpUrl
+from typing import Annotated, Literal, Optional
+from pydantic import BaseModel, Field, HttpUrl, field_validator
+
+TimeBudget = Annotated[float, Field(ge=0.005, le=1440, allow_inf_nan=False)]
 
 
 # --- Ingest ---
 
 class IngestRequest(BaseModel):
     url: str
+
+    @field_validator("url")
+    @classmethod
+    def validate_url(cls, value: str) -> str:
+        url = HttpUrl(value)
+        if url.username or url.password:
+            raise ValueError("Article URLs must not contain credentials")
+        return str(url)
+
     title: Optional[str] = None
     source_hint: Optional[str] = None
 
@@ -23,7 +34,7 @@ class IngestResponse(BaseModel):
 
 class RecommendRequest(BaseModel):
     query: Optional[str] = None
-    time_budget: Optional[float] = None
+    time_budget: Optional[TimeBudget] = None
     topic: Optional[str] = None
     content_type: Optional[str] = None
 
@@ -50,6 +61,10 @@ class RecommendResponse(BaseModel):
     items: list[RecommendItem]
 
 
+class ArticleReadingPlan(RecommendResponse):
+    resume_positions: dict[uuid.UUID, int] = Field(default_factory=dict)
+
+
 # --- Content / Segment ---
 
 class SegmentResponse(BaseModel):
@@ -73,10 +88,10 @@ class SegmentResponse(BaseModel):
 
 class TrackRequest(BaseModel):
     segment_id: uuid.UUID
-    time_spent: float  # seconds
-    words_read: int
+    time_spent: float = Field(ge=0, allow_inf_nan=False)  # seconds
+    words_read: int = Field(ge=0)
     completed: bool = False
-    paragraph_end: Optional[int] = None  # paragraph index user stopped at (for partial reads)
+    paragraph_end: Optional[int] = Field(default=None, ge=0)  # exclusive
 
 
 class TrackResponse(BaseModel):
@@ -94,6 +109,8 @@ class ArchiveItem(BaseModel):
     status: str
     created_at: datetime
     completion_percent: float = 0
+    url: Optional[str] = None
+    error_message: Optional[str] = None
 
 
 class ArchiveResponse(BaseModel):
@@ -125,12 +142,48 @@ class ParsedQuery(BaseModel):
 
 class ManualSessionRequest(BaseModel):
     content_ids: list[uuid.UUID]
-    time_budget: float  # minutes
+    time_budget: TimeBudget  # minutes
 
 
 # --- Auto Pack ---
 
 class AutoPackRequest(BaseModel):
-    time_budget: float
+    time_budget: TimeBudget
     topic: Optional[str] = None
     content_type: Optional[str] = None
+
+
+class BriefingRequest(BaseModel):
+    time_budget: Annotated[float, Field(ge=1, le=120, allow_inf_nan=False)]
+    topic: Optional[str] = Field(default=None, max_length=200)
+    content_type: Optional[str] = Field(default=None, max_length=50)
+    synthesize: bool = True
+    include_reading_route: bool = False
+    exclude_content_ids: list[uuid.UUID] = Field(default_factory=list, max_length=60)
+
+
+class BriefingPassage(BaseModel):
+    id: str
+    content_id: uuid.UUID
+    title: str
+    source: Optional[str]
+    segment_index: int
+    paragraph_index: int
+    text: str
+
+
+class BriefingEntry(BaseModel):
+    kind: Literal["excerpt", "takeaway", "connection", "tension"]
+    text: str
+    evidence_ids: list[str]
+    evidence_quotes: dict[str, str] = Field(default_factory=dict)
+
+
+class BriefingResponse(BaseModel):
+    mode: Literal["excerpts", "synthesis"]
+    synthesis_available: bool
+    time_budget: float
+    total_estimated_time: float
+    entries: list[BriefingEntry]
+    evidence: list[BriefingPassage]
+    reading_route: Optional[RecommendResponse] = None

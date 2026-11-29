@@ -75,33 +75,28 @@ function switchTab(tab) {
 // ═══════════════════════════════════════════
 saveBtn.addEventListener("click", async () => {
     saveBtn.disabled = true;
-    saveBtn.textContent = "Saving...";
-    showStatus(status, "Queued — processing in background ✓", "loading");
-
-    const tabs = await chrome.tabs.query({ active: true, currentWindow: true });
-    const tab = tabs[0];
-
-    // Delegate to background queue engine
-    chrome.runtime.sendMessage(
-        { type: "SAVE_URL", url: tab.url, title: tab.title },
-        () => {
-            // Response comes back when processing is done, but popup may be closed by then.
-            // The background handles updating the queue — we just close.
-        }
-    );
-
-    saveBtn.textContent = "Queued ✓";
-    // Switch to queue tab so user can see progress
-    switchTab("queue");
-    loadQueue();
+    saveBtn.textContent = "Saving…";
+    try {
+        const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
+        const result = await chrome.runtime.sendMessage({ type: "SAVE_URL", url: tab?.url, title: tab?.title });
+        if (!result?.success) throw new Error(result?.error || "Could not save this link.");
+        showStatus(status, "Added to your queue.", "success");
+        switchTab("queue");
+        loadQueue();
+    } catch (error) {
+        showStatus(status, error.message, "error");
+    } finally {
+        saveBtn.disabled = false;
+        saveBtn.textContent = "Save to TimeRead";
+    }
 });
 
 // ═══════════════════════════════════════════
 // QUEUE RENDERING
 // ═══════════════════════════════════════════
 async function loadQueue() {
-    chrome.runtime.sendMessage({ type: "GET_QUEUE" }, ({ queue }) => {
-        renderQueue(queue || []);
+    chrome.runtime.sendMessage({ type: "GET_QUEUE" }, (response) => {
+        renderQueue(response?.queue || []);
     });
 }
 
@@ -224,8 +219,17 @@ saveSettingsBtn.addEventListener("click", () => {
     const apiUrl = apiUrlInput.value.trim().replace(/\/$/, "");
     const token = apiTokenInput.value.trim();
 
-    if (!apiUrl) {
-        showStatus(settingsStatus, "API URL is required", "error");
+    try {
+        const url = new URL(apiUrl);
+        const local = ["localhost", "127.0.0.1", "[::1]"].includes(url.hostname);
+        if (url.protocol !== "https:" && !(local && url.protocol === "http:")) throw new Error();
+        if (url.username || url.password || url.pathname !== "/" || url.search || url.hash) throw new Error();
+    } catch {
+        showStatus(settingsStatus, "Enter the HTTPS address of your TimeRead web app.", "error");
+        return;
+    }
+    if (!token) {
+        showStatus(settingsStatus, "Capture token is required.", "error");
         return;
     }
 

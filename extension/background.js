@@ -1,281 +1,181 @@
-/**
- * TimeRead Extension — Background Service Worker
- * Handles save queue, status polling, context menu, and badge updates.
- *
- * Queue entry shape:
- *   { id: string, url: string, title: string,
- *     status: "pending"|"processing"|"done"|"failed",
- *     error?: string, savedAt: number, estimatedTime?: number }
- */
-
-const POLL_INTERVAL_MS = 2000;
-const MAX_POLLS = 30; // 60s max per item
+/* The queue is durable across Manifest V3 worker restarts. */
 const QUEUE_KEY = "saveQueue";
+const REFRESH_ALARM = "timeread-refresh";
+let storageWork = Promise.resolve();
+const inFlight = new Map();
 
-// ═══════════════════════════════════════════
-// CONTEXT MENU
-// ═══════════════════════════════════════════
 chrome.runtime.onInstalled.addListener(() => {
-    chrome.contextMenus.create({
-        id: "timeread-save-link",
-        title: "Save to TimeRead",
-        contexts: ["link"],
-    });
-    chrome.contextMenus.create({
-        id: "timeread-save-page",
-        title: "Save this page to TimeRead",
-        contexts: ["page"],
-    });
-
-    // Auto-sync alarm
+    for (const [id, title, context] of [
+        ["timeread-save-link", "Save to TimeRead", "link"],
+        ["timeread-save-page", "Save this page to TimeRead", "page"],
+    ]) {
+        chrome.contextMenus.create({ id, title, contexts: [context] });
+    }
     chrome.alarms.create("twitter-bookmark-sync", { periodInMinutes: 60 });
+    void refresh();
 });
+chrome.runtime.onStartup.addListener(() => { void refresh(); });
 
 chrome.contextMenus.onClicked.addListener((info, tab) => {
-    if (info.menuItemId === "timeread-save-link") {
-        // Save the right-clicked link URL (not the current page)
-        const url = info.linkUrl;
-        const title = info.selectionText || url;
-        handleSave(url, title);
-    }
-    if (info.menuItemId === "timeread-save-page") {
-        handleSave(tab.url, tab.title);
-    }
+    if (info.menuItemId === "timeread-save-link") void save(info.linkUrl, info.selectionText);
+    if (info.menuItemId === "timeread-save-page") void save(tab?.url, tab?.title);
 });
-
-// ═══════════════════════════════════════════
-// AUTO-SYNC TWITTER BOOKMARKS
-// ═══════════════════════════════════════════
-chrome.alarms.onAlarm.addListener((alarm) => {
-    if (alarm.name === "twitter-bookmark-sync") {
-        autoSyncTwitterBookmarks();
-    }
+chrome.alarms.onAlarm.addListener(({ name }) => {
+    if (name === REFRESH_ALARM) void refresh();
+    if (name === "twitter-bookmark-sync") void autoSyncTwitterBookmarks();
 });
 
 async function autoSyncTwitterBookmarks() {
-    const { apiUrl, token, twitterAutoSync } = await chrome.storage.local.get([
-        "apiUrl", "token", "twitterAutoSync",
-    ]);
+    const { apiUrl, token, twitterAutoSync } = await settings();
     if (!twitterAutoSync || !apiUrl || !token) return;
-
-    const tabs = await chrome.tabs.query({
+    const [tab] = await chrome.tabs.query({
         url: ["*://twitter.com/i/bookmarks*", "*://x.com/i/bookmarks*"],
     });
-    if (tabs.length > 0) {
-        chrome.tabs.sendMessage(tabs[0].id, { type: "AUTO_IMPORT" });
-    }
+    if (tab?.id) await chrome.tabs.sendMessage(tab.id, { type: "AUTO_IMPORT" }).catch(() => {});
 }
 
-// ═══════════════════════════════════════════
-// MESSAGE LISTENER
-// ═══════════════════════════════════════════
-chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
-    if (request.type === "SAVE_URL") {
-        handleSave(request.url, request.title).then(sendResponse);
-        return true;
-    }
-    if (request.type === "GET_SETTINGS") {
-        chrome.storage.local.get(["apiUrl", "token", "twitterAutoSync"], (result) => {
-            sendResponse(result);
-        });
-        return true;
-    }
-    if (request.type === "TOGGLE_TWITTER_SYNC") {
-        chrome.storage.local.set({ twitterAutoSync: request.enabled });
-        sendResponse({ ok: true });
-        return true;
-    }
-    if (request.type === "GET_QUEUE") {
-        getQueue().then((queue) => sendResponse({ queue }));
-        return true;
-    }
-    if (request.type === "RETRY_ITEM") {
-        retryItem(request.itemId).then(sendResponse);
-        return true;
-    }
-    if (request.type === "CLEAR_DONE") {
-        clearDoneItems().then(() => sendResponse({ ok: true }));
-        return true;
-    }
+function settings() {
+    return chrome.storage.local.get(["apiUrl", "token", "twitterAutoSync"]);
+}
+
+chrome.runtime.onMessage.addListener((request, sender, respond) => {
+    const actions = {
+        SAVE_URL: () => save(request.url, request.title),
+        GET_QUEUE: async () => ({ queue: await getQueue() }),
+        RETRY_ITEM: () => retry(request.itemId),
+        CLEAR_DONE: () => updateQueue((items) => items.filter((item) => item.status !== "done")),
+    };
+    const action = Object.hasOwn(actions, request.type) && actions[request.type];
+    if (!action) return;
+    if (request.type !== "SAVE_URL" && sender.tab) return;
+    Promise.resolve().then(action).then(respond, (error) => respond({ success: false, error: error.message }));
+    return true;
 });
 
-// ═══════════════════════════════════════════
-// QUEUE STORAGE HELPERS
-// ═══════════════════════════════════════════
 async function getQueue() {
     const data = await chrome.storage.local.get(QUEUE_KEY);
     return data[QUEUE_KEY] || [];
 }
 
-async function setQueue(queue) {
-    try {
-        await chrome.storage.local.set({ [QUEUE_KEY]: queue });
-    } catch (err) {
-        // QuotaExceededError — prune done items and retry once
-        if (err.name === "QuotaExceededError" || (err.message && err.message.includes("QUOTA_BYTES"))) {
-            const pruned = queue.filter((item) => item.status !== "done");
-            try {
-                await chrome.storage.local.set({ [QUEUE_KEY]: pruned });
-            } catch (e2) {
-                console.error("[TimeRead] Queue storage quota exceeded even after pruning:", e2);
-            }
-        } else {
-            console.error("[TimeRead] setQueue error:", err);
-        }
-    }
-}
-
-async function updateItem(id, patch) {
-    const queue = await getQueue();
-    const idx = queue.findIndex((item) => item.id === id);
-    if (idx === -1) return;
-    queue[idx] = { ...queue[idx], ...patch };
-    await setQueue(queue);
-    updateBadge(queue);
-}
-
-async function clearDoneItems() {
-    const queue = await getQueue();
-    const active = queue.filter((item) => item.status !== "done");
-    await setQueue(active);
-    updateBadge(active);
-}
-
-// ═══════════════════════════════════════════
-// BADGE
-// ═══════════════════════════════════════════
-function updateBadge(queue) {
-    const pending = queue.filter((i) => i.status === "pending" || i.status === "processing").length;
-    const failed = queue.filter((i) => i.status === "failed").length;
-
-    if (failed > 0) {
-        chrome.action.setBadgeText({ text: String(failed) });
-        chrome.action.setBadgeBackgroundColor({ color: "#f44336" });
-    } else if (pending > 0) {
-        chrome.action.setBadgeText({ text: String(pending) });
-        chrome.action.setBadgeBackgroundColor({ color: "#FF9800" });
-    } else {
-        chrome.action.setBadgeText({ text: "" });
-    }
-}
-
-// ═══════════════════════════════════════════
-// CORE SAVE + POLL LOGIC
-// ═══════════════════════════════════════════
-async function handleSave(url, title) {
-    const { apiUrl, token } = await chrome.storage.local.get(["apiUrl", "token"]);
-
-    if (!apiUrl) {
-        return { success: false, error: "Configure your TimeRead API URL in settings" };
-    }
-
-    // Generate a temporary local ID for queue tracking
-    const localId = `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
-
-    // Add to queue as pending
-    const queue = await getQueue();
-    const entry = {
-        id: localId,
-        url,
-        title: title || url,
-        status: "pending",
-        savedAt: Date.now(),
-    };
-    queue.push(entry);
-    await setQueue(queue);
-    updateBadge(queue);
-
-    const headers = { "Content-Type": "application/json" };
-    if (token) headers["Authorization"] = `Bearer ${token}`;
-
-    try {
-        const response = await fetch(`${apiUrl}/api/ingest`, {
-            method: "POST",
-            headers,
-            body: JSON.stringify({ url, title }),
-        });
-
-        if (!response.ok) {
-            const err = await response.json().catch(() => ({}));
-            throw new Error(err.detail || `HTTP ${response.status}`);
-        }
-
-        const data = await response.json();
-
-        if (data.status === "ready") {
-            await updateItem(localId, {
-                id: data.content_id,
-                status: "done",
-                title: data.title || title || url,
-            });
-            return { success: true, message: "Already saved" };
-        }
-
-        // Mark processing with real content_id, swap local ID
-        const realId = data.content_id;
-        const currentQueue = await getQueue();
-        const idx = currentQueue.findIndex((i) => i.id === localId);
-        if (idx !== -1) {
-            currentQueue[idx] = { ...currentQueue[idx], id: realId, status: "processing" };
-            await setQueue(currentQueue);
-            updateBadge(currentQueue);
-        }
-
-        // Poll for completion
-        const result = await pollUntilDone(realId, apiUrl, token);
-        return result;
-    } catch (err) {
-        await updateItem(localId, { status: "failed", error: err.message });
-        return { success: false, error: err.message };
-    }
-}
-
-async function pollUntilDone(contentId, apiUrl, token) {
-    for (let i = 0; i < MAX_POLLS; i++) {
-        await new Promise((r) => setTimeout(r, POLL_INTERVAL_MS));
+function updateQueue(update) {
+    const next = storageWork.then(async () => {
+        const previous = await getQueue();
+        const items = update(previous);
         try {
-            const response = await fetch(`${apiUrl}/api/content/${contentId}/status`, {
-                headers: token ? { Authorization: `Bearer ${token}` } : {},
-            });
-            if (!response.ok) throw new Error(`HTTP ${response.status}`);
-
-            const data = await response.json();
-
-            if (data.status === "ready") {
-                await updateItem(contentId, {
-                    status: "done",
-                    title: data.title,
-                    estimatedTime: data.estimated_time,
-                });
-                return { success: true, title: data.title, time: data.estimated_time };
-            } else if (data.status === "failed") {
-                const errorMsg = data.error_message || "Failed to extract content";
-                await updateItem(contentId, { status: "failed", error: errorMsg });
-                return { success: false, error: errorMsg };
-            }
-            // still processing — update title if we got one
-            if (data.title) {
-                await updateItem(contentId, { title: data.title });
-            }
-        } catch (err) {
-            console.error("[TimeRead] Poll error:", err);
+            await chrome.storage.local.set({ [QUEUE_KEY]: items });
+        } catch (error) {
+            if (!error.message.includes("QUOTA")) throw error;
+            const active = items.filter((item) => item.status !== "done");
+            await chrome.storage.local.set({ [QUEUE_KEY]: active });
         }
-    }
-
-    const timeoutMsg = "Timed out waiting for processing";
-    await updateItem(contentId, { status: "failed", error: timeoutMsg });
-    return { success: false, error: timeoutMsg };
+        updateBadge(items);
+    });
+    storageWork = next.catch(console.error);
+    return next;
 }
 
-async function retryItem(itemId) {
-    const queue = await getQueue();
-    const item = queue.find((i) => i.id === itemId);
-    if (!item) return { success: false, error: "Item not found" };
+function updateItem(id, data) {
+    return updateQueue((items) => items.map((item) => item.id === id ? { ...item, ...data } : item));
+}
 
-    // Remove old entry and re-save
-    const filtered = queue.filter((i) => i.id !== itemId);
-    await setQueue(filtered);
-    updateBadge(filtered);
+function updateBadge(items) {
+    const failures = items.filter((item) => item.status === "failed").length;
+    const pending = items.filter((item) => ["pending", "processing"].includes(item.status)).length;
+    chrome.action.setBadgeText({ text: failures || pending ? String(failures || pending) : "" });
+    if (failures || pending) chrome.action.setBadgeBackgroundColor({ color: failures ? "#f44336" : "#ff9800" });
+}
 
-    return handleSave(item.url, item.title);
+async function api(path, options, config) {
+    const headers = { Authorization: `Bearer ${config.token}`, ...options?.headers };
+    const response = await fetch(`${config.apiUrl.replace(/\/$/, "")}/api${path}`, {
+        ...options, headers, signal: AbortSignal.timeout(10_000),
+    });
+    const data = await response.json().catch(() => ({}));
+    if (!response.ok || !data.status) {
+        const error = new Error(typeof data.detail === "string" ? data.detail : `TimeRead returned ${response.status}`);
+        error.status = response.ok ? 422 : response.status;
+        throw error;
+    }
+    return data;
+}
+
+function refreshItem(item, config) {
+    if (inFlight.has(item.id)) return inFlight.get(item.id);
+    const request = (async () => {
+        try {
+            const result = item.status === "pending"
+                ? await api("/ingest", {
+                    method: "POST",
+                    headers: { "Content-Type": "application/json" },
+                    body: JSON.stringify({ url: item.url, title: item.title }),
+                }, config)
+                : await api(`/content/${item.contentId || item.id}/status`, {}, config);
+            const ready = result.status === "ready";
+            const failed = result.status === "failed";
+            const error = failed ? (result.error_message || "Could not prepare this read.") : undefined;
+            await updateItem(item.id, {
+                contentId: result.content_id || item.contentId,
+                status: ready ? "done" : failed ? "failed" : "processing",
+                title: result.title || item.title,
+                estimatedTime: result.estimated_time,
+                error,
+            });
+            return { success: !failed, error };
+        } catch (error) {
+            if ([400, 401, 403, 404, 422].includes(error.status)) {
+                await updateItem(item.id, { status: "failed", error: error.message });
+                return { success: false, error: error.message };
+            }
+            return { success: true, queued: true };
+        }
+    })().finally(() => inFlight.delete(item.id));
+    inFlight.set(item.id, request);
+    return request;
+}
+
+async function refresh() {
+    try {
+        if (!await chrome.alarms.get(REFRESH_ALARM)) {
+            await chrome.alarms.create(REFRESH_ALARM, { periodInMinutes: 0.5 });
+        }
+        const config = await settings();
+        const queue = await getQueue();
+        updateBadge(queue);
+        if (!config.apiUrl || !config.token) return;
+        const active = queue.filter((item) => ["pending", "processing"].includes(item.status));
+        for (const item of active) {
+            await refreshItem(item, config);
+        }
+    } catch (error) {
+        console.error("Could not refresh the TimeRead queue", error);
+    }
+}
+
+async function save(url, title) {
+    try {
+        const parsed = new URL(url);
+        if (!["http:", "https:"].includes(parsed.protocol)) throw new Error();
+        url = parsed.href;
+    } catch {
+        return { success: false, error: "Open a web article before saving." };
+    }
+    const config = await settings();
+    if (!config.apiUrl || !config.token) return { success: false, error: "Set your TimeRead URL and capture token in Settings." };
+    let entry;
+    await updateQueue((items) => {
+        entry = items.find((item) => item.url === url && ["pending", "processing"].includes(item.status));
+        if (entry) return items;
+        entry = { id: crypto.randomUUID(), url, title: title || url, status: "pending", savedAt: Date.now() };
+        return [...items.filter((item) => item.url !== url), entry];
+    });
+    if (!await chrome.alarms.get(REFRESH_ALARM)) {
+        await chrome.alarms.create(REFRESH_ALARM, { periodInMinutes: 0.5 });
+    }
+    return refreshItem(entry, config);
+}
+
+async function retry(itemId) {
+    const item = (await getQueue()).find((current) => current.id === itemId);
+    if (!item) return { success: false, error: "Item not found." };
+    return save(item.url, item.title);
 }

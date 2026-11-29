@@ -1,344 +1,245 @@
-"""Integration tests for all four FastAPI routers.
-
-Uses TestClient with mock DB — no PostgreSQL required.
-The auth dependency is overridden so all requests pass authentication.
-
-Routers under test:
-- POST /ingest, GET /content/{id}/status
-- POST /recommend
-- GET /archive
-- POST /session/track, GET /content/{id}/segment/{segment_id}
-"""
-import sys
-import os
+"""Exercise saving, packing, tracking and browsing through the real HTTP routes."""
+from datetime import datetime, timedelta, timezone
 import uuid
-from unittest.mock import MagicMock, patch
-from datetime import datetime, timezone
+from unittest.mock import Mock
 
 import pytest
 
-sys.path.insert(0, os.path.join(os.path.dirname(__file__), '..'))
+from models.content import Content, Segment, UserStats
+from services.extractor import ExtractionError
+from services.text_utils import count_words, split_paragraphs
 
 
-# --- Helpers ---
-
-def _content(status="ready", **kwargs):
-    """Create a mock Content object with sensible defaults."""
-    obj = MagicMock()
-    obj.id = kwargs.get('id', uuid.uuid4())
-    obj.title = kwargs.get('title', 'Test Article')
-    obj.url = kwargs.get('url', 'https://example.com/test')
-    obj.source = kwargs.get('source', 'example.com')
-    obj.author = kwargs.get('author', 'Test Author')
-    obj.content_type = kwargs.get('content_type', 'article')
-    obj.status = status
-    obj.estimated_time = kwargs.get('estimated_time', 5.0)
-    obj.word_count = kwargs.get('word_count', 1000)
-    obj.clean_text = kwargs.get('clean_text', 'Content text here.')
-    obj.error_message = None
-    obj.created_at = datetime.now(timezone.utc)
-    obj.embedding = None
-    return obj
+def paragraphs(*sizes):
+    return "\n\n".join(" ".join(f"p{index}w{word}" for word in range(size)) for index, size in enumerate(sizes))
 
 
-def _segment(content_id=None, **kwargs):
-    """Create a mock Segment object with sensible defaults."""
-    obj = MagicMock()
-    obj.id = kwargs.get('id', uuid.uuid4())
-    obj.content_id = content_id or uuid.uuid4()
-    obj.segment_index = kwargs.get('segment_index', 0)
-    obj.text = kwargs.get('text', 'Segment text here. More words to fill out the content.')
-    obj.word_count = kwargs.get('word_count', 200)
-    obj.estimated_time = kwargs.get('estimated_time', 1.0)
-    return obj
+@pytest.fixture
+def article(db_session):
+    created_at = datetime(2025, 1, 1, tzinfo=timezone.utc)
+    count = 0
+
+    def create(title, *texts, **fields):
+        nonlocal count
+        count += 1
+        with db_session() as db:
+            content = Content(title=title, url=f"https://example.com/{count}", status="ready",
+                              created_at=created_at + timedelta(days=count),
+                              content_type=fields.pop("content_type", "article"), **fields)
+            db.add(content)
+            db.flush()
+            ids = []
+            for index, text in enumerate(texts):
+                words = count_words(text)
+                segment = Segment(content_id=content.id, segment_index=index, text=text,
+                                  word_count=words, estimated_time=words / 200)
+                db.add(segment)
+                db.flush()
+                ids.append(str(segment.id))
+            content_id = str(content.id)
+            db.commit()
+            return content_id, ids
+
+    return create
 
 
-# ==================== INGEST ROUTER ====================
-
-class TestIngestRouter:
-    def test_ingest_new_url_returns_202(self, client, mock_db):
-        """POST /ingest with a new URL creates content and returns 202."""
-        # No existing content
-        mock_db.query.return_value.filter.return_value.first.return_value = None
-
-        with patch('tasks.process_content.process_content_task') as mock_task:
-            mock_task.delay = MagicMock()
-            response = client.post("/ingest", json={"url": "https://example.com/brand-new"})
-
-        assert response.status_code == 202
-        data = response.json()
-        assert "content_id" in data
-        assert "status" in data
-
-    def test_ingest_duplicate_url_returns_existing(self, client, mock_db):
-        """POST /ingest with a URL that already exists returns the existing record."""
-        existing = _content(status="ready")
-        mock_db.query.return_value.filter.return_value.first.return_value = existing
-
-        response = client.post("/ingest", json={"url": "https://example.com/existing"})
-
-        assert response.status_code == 202
-        data = response.json()
-        assert str(data["content_id"]) == str(existing.id)
-        assert data["message"] == "Already saved"
-
-    def test_get_content_status_200_for_known_content(self, client, mock_db):
-        """GET /content/{id}/status returns 200 with status for known content."""
-        content = _content(status="ready")
-        mock_db.query.return_value.filter.return_value.first.return_value = content
-
-        response = client.get(f"/content/{content.id}/status")
-
-        assert response.status_code == 200
-        data = response.json()
-        assert data["status"] == "ready"
-        assert str(data["content_id"]) == str(content.id)
-
-    def test_get_content_status_404_for_unknown(self, client, mock_db):
-        """GET /content/{id}/status returns 404 for unknown content ID."""
-        mock_db.query.return_value.filter.return_value.first.return_value = None
-
-        response = client.get(f"/content/{uuid.uuid4()}/status")
-
-        assert response.status_code == 404
-
-    def test_get_content_status_422_for_invalid_uuid(self, client, mock_db):
-        """GET /content/{id}/status returns 422 for a non-UUID path param."""
-        response = client.get("/content/not-a-uuid/status")
-        assert response.status_code == 422
-
-    def test_ingest_celery_unavailable_calls_sync_pipeline(self, client, mock_db):
-        """When Celery raises, run_pipeline is called synchronously as fallback."""
-        mock_db.query.return_value.filter.return_value.first.return_value = None
-
-        with patch('routers.ingest.process_content_task') as mock_celery, \
-             patch('routers.ingest.run_pipeline') as mock_pipeline:
-            mock_celery.delay.side_effect = Exception("Redis down")
-            response = client.post("/ingest", json={"url": "https://example.com/fallback"})
-
-        assert response.status_code == 202
-        mock_pipeline.assert_called_once()
+def test_authentication_and_request_validation(client):
+    assert client.get("/archive", headers={"Authorization": "Bearer invalid"}).status_code == 401
+    assert client.get("/health", headers={"Authorization": ""}).status_code == 200
+    assert client.post("/ingest", json={"url": "invalid"}).status_code == 422
+    assert client.post("/recommend", json={}).status_code == 422
+    assert client.post("/recommend/auto-pack", json={"time_budget": 0}).status_code == 422
+    assert client.post("/session/manual", json={"time_budget": 5, "content_ids": []}).status_code == 400
+    assert client.post("/session/track", json={"segment_id": "invalid", "time_spent": 0, "words_read": 0}).status_code == 422
+    assert client.get("/content/not-a-uuid/status").status_code == 422
+    assert client.get(f"/content/{uuid.uuid4()}/status").status_code == 404
+    assert client.get("/archive?limit=201").status_code == 422
+    assert client.get("/archive?page=0").status_code == 422
 
 
-# ==================== RECOMMEND ROUTER ====================
+def test_ingest_queue_and_duplicate_use_same_record(client, monkeypatch):
+    from tasks import process_content
 
-class TestRecommendRouter:
-    def test_recommend_empty_library_returns_404(self, client, mock_db):
-        """POST /recommend with no content returns 404 (no items to recommend)."""
-        with patch('routers.recommend.generate_pack') as mock_pack:
-            mock_pack.return_value = {
-                "session_id": str(uuid.uuid4()),
-                "total_estimated_time": 0.0,
-                "items": [],
-            }
-            response = client.post("/recommend", json={"query": "15 minutes"})
-
-        # Router raises 404 when pack has no items
-        assert response.status_code == 404
-
-    def test_recommend_with_items_returns_200(self, client, mock_db):
-        """POST /recommend with available content returns pack with items."""
-        seg_id = uuid.uuid4()
-        content_id = uuid.uuid4()
-        with patch('routers.recommend.generate_pack') as mock_pack:
-            mock_pack.return_value = {
-                "session_id": str(uuid.uuid4()),
-                "total_estimated_time": 5.0,
-                "items": [{
-                    "content_id": str(content_id),
-                    "segment_id": str(seg_id),
-                    "title": "Test Article",
-                    "source": "example.com",
-                    "author": "Author",
-                    "content_type": "article",
-                    "estimated_time": 5.0,
-                    "segment_index": 0,
-                    "total_segments": 1,
-                    "is_continuation": False,
-                }],
-            }
-            response = client.post("/recommend", json={"time_budget": 15.0})
-
-        assert response.status_code == 200
-        data = response.json()
-        assert len(data["items"]) == 1
-        assert data["total_estimated_time"] == 5.0
-
-    def test_recommend_no_time_budget_no_query_returns_422(self, client, mock_db):
-        """POST /recommend with neither query nor time_budget returns 422."""
-        response = client.post("/recommend", json={})
-        assert response.status_code == 422
-
-    def test_recommend_invalid_time_budget_type_returns_422(self, client, mock_db):
-        """POST /recommend with non-numeric time_budget returns 422."""
-        response = client.post("/recommend", json={"time_budget": "fifteen"})
-        assert response.status_code == 422
-
-    def test_recommend_uses_llm_parser_for_query(self, client, mock_db):
-        """POST /recommend with only a query string calls parse_query."""
-        with patch('routers.recommend.parse_query') as mock_parse, \
-             patch('routers.recommend.generate_pack') as mock_pack:
-            mock_parse.return_value = {"time_budget": 10, "topic": None, "content_type": None}
-            mock_pack.return_value = {
-                "session_id": str(uuid.uuid4()),
-                "total_estimated_time": 0.0,
-                "items": [],
-            }
-            client.post("/recommend", json={"query": "10 minutes of reading"})
-
-        mock_parse.assert_called_once_with("10 minutes of reading")
+    publish = Mock()
+    monkeypatch.setattr(process_content.process_content_task, "apply_async", publish)
+    first = client.post("/ingest", json={"url": "https://example.com/a"})
+    duplicate = client.post("/ingest", json={"url": "https://example.com/a"})
+    assert first.status_code == duplicate.status_code == 202
+    assert first.json()["content_id"] == duplicate.json()["content_id"]
+    assert duplicate.json()["message"] == "Already saved"
+    publish.assert_called_once()
 
 
-# ==================== ARCHIVE ROUTER ====================
+def test_failed_ingest_can_retry_and_restore_preserves_segments(client, monkeypatch):
+    from tasks import process_content
 
-class TestArchiveRouter:
-    def _setup_empty_archive(self, mock_db):
-        """Configure mock_db to return empty archive."""
-        # The archive router calls query().count() for total, then
-        # query()....all() for the paginated result.
-        mock_db.query.return_value.count.return_value = 0
-        mock_db.query.return_value.filter.return_value.count.return_value = 0
-        (mock_db.query.return_value
-            .filter.return_value
-            .order_by.return_value
-            .offset.return_value
-            .limit.return_value
-            .all.return_value) = []
-        (mock_db.query.return_value
-            .order_by.return_value
-            .offset.return_value
-            .limit.return_value
-            .all.return_value) = []
+    monkeypatch.setattr(process_content.process_content_task, "apply_async", Mock(side_effect=OSError))
+    text = paragraphs(200, 200)
+    fetch = Mock(side_effect=[ExtractionError("Source unavailable"), {"clean_text": text, "title": "Recovered"}])
+    monkeypatch.setattr(process_content, "fetch_and_extract", fetch)
+    data = {"url": "https://example.com/retry"}
+    first = client.post("/ingest", json=data)
+    content_id = first.json()["content_id"]
+    status_url = f"/content/{content_id}/status"
+    assert client.get(status_url).json()["status"] == "failed"
+    assert client.post("/ingest", json=data).json()["content_id"] == content_id
+    assert client.get(status_url).json()["status"] == "ready"
 
-    def test_archive_empty_returns_empty_items(self, client, mock_db):
-        """GET /archive with no content returns empty items list."""
-        self._setup_empty_archive(mock_db)
-        response = client.get("/archive")
-        assert response.status_code == 200
-        data = response.json()
-        assert data["items"] == []
-        assert data["total"] == 0
-        assert data["page"] == 1
-
-    def test_archive_default_pagination(self, client, mock_db):
-        """GET /archive uses default page=1, limit=20."""
-        self._setup_empty_archive(mock_db)
-        response = client.get("/archive")
-        assert response.status_code == 200
-        data = response.json()
-        assert data["page"] == 1
-        assert data["limit"] == 20
-
-    def test_archive_custom_pagination(self, client, mock_db):
-        """GET /archive respects page and limit query params."""
-        self._setup_empty_archive(mock_db)
-        response = client.get("/archive?page=3&limit=10")
-        assert response.status_code == 200
-        data = response.json()
-        assert data["page"] == 3
-        assert data["limit"] == 10
-
-    def test_archive_limit_over_50_rejected(self, client, mock_db):
-        """GET /archive rejects limit > 50 with 422."""
-        response = client.get("/archive?limit=100")
-        assert response.status_code == 422
-
-    def test_archive_page_zero_rejected(self, client, mock_db):
-        """GET /archive rejects page < 1 with 422."""
-        response = client.get("/archive?page=0")
-        assert response.status_code == 422
+    segment_id = client.get(f"/content/{content_id}/segments").json()["items"][0]["segment_id"]
+    assert client.delete(f"/content/{content_id}").status_code == 200
+    assert client.get(f"/content/{content_id}/segment/{segment_id}").status_code == 404
+    assert client.post("/ingest", json=data).json()["status"] == "ready"
+    assert client.get(f"/content/{content_id}/segment/{segment_id}").json()["text"] == text
+    assert fetch.call_count == 2
 
 
-# ==================== SESSION ROUTER ====================
+def test_pdf_upload_is_ready_without_a_worker(client, monkeypatch):
+    from routers import ingest
 
-class TestSessionRouter:
-    def test_track_reading_happy_path_returns_ok(self, client, mock_db):
-        """POST /session/track records reading progress and returns ok=true."""
-        seg = _segment()
-        # First query: segment lookup; second: user_stats
-        mock_db.query.return_value.filter.return_value.first.side_effect = [seg, None]
+    monkeypatch.setattr(ingest, "extract_pdf_bytes", lambda data: {"clean_text": paragraphs(150)})
+    response = client.post("/upload-pdf", files={"file": ("test.pdf", b"%PDF", "application/pdf")})
+    assert response.status_code == 202
+    data = response.json()
+    assert data["status"] == "ready"
+    segments = client.get(f'/content/{data["content_id"]}/segments').json()["items"]
+    assert len(segments) == 1
 
-        payload = {
-            "segment_id": str(seg.id),
-            "time_spent": 120.0,
-            "words_read": 400,
-            "completed": True,
-        }
-        response = client.post("/session/track", json=payload)
 
-        assert response.status_code == 200
-        assert response.json()["ok"] is True
+def test_auto_pack_skips_oversized_paragraph_and_uses_exact_total(client, article):
+    article("Too long", paragraphs(300))
+    best, _ = article("Fits", paragraphs(121, 101))
+    short, _ = article("Shorter", paragraphs(78))
+    pack = client.post("/recommend/auto-pack", json={"time_budget": 1}).json()
+    assert [item["content_id"] for item in pack["items"]] == [best, short]
+    assert pack["items"][0]["paragraph_end"] == 1
+    assert pack["total_estimated_time"] == 0.995
 
-    def test_track_reading_404_for_unknown_segment(self, client, mock_db):
-        """POST /session/track returns 404 when segment doesn't exist."""
-        mock_db.query.return_value.filter.return_value.first.return_value = None
+    for item in pack["items"]:
+        data = client.get(f'/content/{item["content_id"]}/segment/{item["segment_id"]}').json()
+        text = split_paragraphs(data["text"])[item["paragraph_start"]:item["paragraph_end"]]
+        assert item["estimated_time"] == sum(map(count_words, text)) / 200
 
-        payload = {
-            "segment_id": str(uuid.uuid4()),
-            "time_spent": 60.0,
-            "words_read": 200,
-            "completed": False,
-        }
-        response = client.post("/session/track", json=payload)
 
-        assert response.status_code == 404
+def test_auto_pack_uses_multiple_segments_of_one_article(client, article):
+    _, segments = article("Multi-part", paragraphs(500, 500), paragraphs(200, 200))
+    pack = client.post("/recommend/auto-pack", json={"time_budget": 6}).json()
+    assert [item["segment_id"] for item in pack["items"]] == segments
+    assert pack["items"][1]["paragraph_end"] == 1
+    assert pack["total_estimated_time"] == 6
 
-    def test_track_reading_422_for_invalid_segment_id(self, client, mock_db):
-        """POST /session/track returns 422 for a non-UUID segment_id."""
-        response = client.post("/session/track", json={
-            "segment_id": "not-a-uuid",
-            "time_spent": 60.0,
-            "words_read": 200,
+
+def test_reading_position_is_monotonic_across_topic_manual_and_archive(client, article, db_session):
+    content, (first, second) = article("Space newsletter", paragraphs(100, 100, 100), paragraphs(200), content_type="substack")
+    article("Space article", paragraphs(200))
+
+    with db_session() as db:
+        db.add(UserStats(id=1))
+        db.commit()
+
+    def track(segment_id, end):
+        return client.post("/session/track", json={"segment_id": segment_id, "paragraph_end": end,
+                                                   "words_read": 100, "time_spent": 30})
+
+    assert track(first, 2).status_code == 200
+    assert track(first, 1).status_code == 200
+    assert track(first, 4).status_code == 422
+
+    candidates = client.post("/recommend", json={"query": "1 minute of substack about space"}).json()["items"]
+    assert [i["content_id"] for i in candidates] == [content]
+    assert candidates[0]["paragraph_start"] == 2
+
+    manual = client.post("/session/manual", json={"content_ids": [content, content], "time_budget": 0.5}).json()
+    assert len(manual["items"]) == 1
+    assert manual["items"][0]["segment_id"] == first
+    assert manual["items"][0]["paragraph_start"] == 2
+    assert manual["items"][0]["paragraph_end"] is None
+
+    assert track(first, 3).status_code == 200
+    resumed = client.get(f"/content/{content}/segments?resume=true").json()
+    assert [i["segment_id"] for i in resumed["items"]] == [second]
+    assert track(second, 1).status_code == 200
+    assert client.post("/recommend/auto-pack", json={"time_budget": 1, "content_type": "substack"}).status_code == 404
+    assert len(client.get(f"/content/{content}/segments?resume=true").json()["items"]) == 2
+    with db_session() as db:
+        assert db.get(UserStats, 1).total_words == 400
+
+
+def test_whole_article_context_keeps_completed_sections_and_resume_offsets(client, article):
+    content, (first, second, third) = article("Long read", paragraphs(100, 100), paragraphs(120, 100), paragraphs(30))
+    for segment_id, end in [(first, 2), (second, 1)]:
+        result = client.post("/session/track", json={
+            "segment_id": segment_id, "paragraph_end": end, "time_spent": 30, "words_read": 100,
         })
-        assert response.status_code == 422
+        assert result.status_code == 200
 
-    def test_track_reading_updates_user_stats(self, client, mock_db):
-        """POST /session/track with user_stats present updates reading speed."""
-        seg = _segment()
-        user_stats = MagicMock()
-        user_stats.total_time = 400.0  # > 300 sec threshold
-        user_stats.total_words = 1200
-        user_stats.reading_speed = 200.0
-        mock_db.query.return_value.filter.return_value.first.side_effect = [seg, user_stats]
+    path = f"/content/{content}/segments"
+    resumed = client.get(f"{path}?resume=true").json()
+    assert [item["segment_id"] for item in resumed["items"]] == [second, third]
+    assert [item["paragraph_start"] for item in resumed["items"]] == [1, 0]
+    assert "resume_positions" not in resumed
 
-        payload = {
-            "segment_id": str(seg.id),
-            "time_spent": 60.0,
-            "words_read": 200,
-            "completed": True,
-        }
-        response = client.post("/session/track", json=payload)
+    with_context = client.get(f"{path}?resume=true&include_context=true").json()
+    assert [item["segment_id"] for item in with_context["items"]] == [first, second, third]
+    assert [item["paragraph_start"] for item in with_context["items"]] == [0, 0, 0]
+    assert with_context["resume_positions"] == {first: 2, second: 1}
 
-        assert response.status_code == 200
-        # user_stats should have been mutated
-        assert user_stats.total_words == 1400  # 1200 + 200
+    assert client.post(f"/content/{content}/finish").status_code == 200
+    reopened = client.get(f"{path}?resume=true&include_context=true").json()
+    assert reopened["resume_positions"] == {}
+    assert [item["segment_id"] for item in reopened["items"]] == [first, second, third]
 
-    def test_get_segment_returns_text_and_metadata(self, client, mock_db):
-        """GET /content/{id}/segment/{id} returns segment text and metadata."""
-        content = _content(status="ready")
-        seg = _segment(content_id=content.id)
 
-        # Router queries: Segment first, then Content, then count
-        mock_db.query.return_value.filter.return_value.first.side_effect = [seg, content]
-        mock_db.query.return_value.filter.return_value.scalar.return_value = 1
+def test_archive_filters_paginates_and_shows_partial_progress(client, article):
+    _, (first,) = article("Earlier", paragraphs(100, 300))
+    latest, _ = article("Later", paragraphs(200))
+    response = client.post("/session/track", json={"segment_id": first, "paragraph_end": 1,
+                                                 "words_read": 100, "time_spent": 30})
+    assert response.status_code == 200
+    page = client.get("/archive?limit=1").json()
+    assert page["total"] == 2 and page["items"][0]["content_id"] == latest
+    older = client.get("/archive?limit=1&page=2").json()["items"][0]
+    assert older["completion_percent"] == 25
+    assert client.get("/archive?search=earlier").json()["total"] == 1
 
-        response = client.get(f"/content/{content.id}/segment/{seg.id}")
+    assert client.post(f"/content/{latest}/finish").status_code == 200
+    assert client.get("/archive").json()["total"] == 1
+    assert client.get("/archive?hide_finished=false").json()["items"][0]["completion_percent"] == 100
 
-        assert response.status_code == 200
-        data = response.json()
-        assert data["text"] == seg.text
-        assert data["segment_index"] == seg.segment_index
-        assert data["word_count"] == seg.word_count
 
-    def test_get_segment_404_for_unknown_segment(self, client, mock_db):
-        """GET /content/{id}/segment/{id} returns 404 if segment not found."""
-        mock_db.query.return_value.filter.return_value.first.return_value = None
+def test_rss_preview_parses_public_entries(client, monkeypatch):
+    import httpx
+    from routers import ingest
 
-        response = client.get(f"/content/{uuid.uuid4()}/segment/{uuid.uuid4()}")
+    url = "https://example.com/feed.xml"
+    xml = b"""<rss version="2.0"><channel><title>Test feed</title>
+      <item><title>First article</title><link>https://example.com/read</link></item>
+      <item><title>Non-web link</title><link>mailto:owner@example.com</link></item>
+    </channel></rss>"""
+    monkeypatch.setattr(ingest, "fetch_public", lambda *_args, **_kwargs: httpx.Response(
+        200, content=xml, request=httpx.Request("GET", url)
+    ))
+    response = client.get("/rss", params={"url": url})
+    assert response.status_code == 200
+    assert response.json() == {
+        "feedTitle": "Test feed",
+        "entries": [{"title": "First article", "link": "https://example.com/read", "pubDate": ""}],
+    }
 
-        assert response.status_code == 404
 
-    def test_get_segment_422_for_non_uuid_params(self, client, mock_db):
-        """GET /content/{id}/segment/{id} returns 422 for non-UUID path params."""
-        response = client.get("/content/not-uuid/segment/also-not-uuid")
-        assert response.status_code == 422
+def test_saving_a_stalled_url_requeues_the_same_record(client, db_session, monkeypatch):
+    from tasks import process_content
+
+    with db_session() as db:
+        saved = Content(title="Stalled", url="https://example.com/stalled", content_type="article",
+                        status="processing", updated_at=datetime.now(timezone.utc) - timedelta(minutes=30))
+        db.add(saved)
+        db.flush()
+        content_id = str(saved.id)
+        db.commit()
+
+    publish = Mock()
+    monkeypatch.setattr(process_content.process_content_task, "apply_async", publish)
+    result = client.post("/ingest", json={"url": "https://example.com/stalled"}).json()
+    assert result["content_id"] == content_id
+    assert client.get(f"/content/{content_id}/status").json()["status"] == "pending"
+    publish.assert_called_once_with(args=[content_id], retry=False)

@@ -27,7 +27,10 @@ async function apiFetch<T>(path: string, options: FetchOptions = {}): Promise<T>
 
   if (!response.ok) {
     const error = await response.json().catch(() => ({ detail: "Request failed" }));
-    throw new Error(error.detail || `API error: ${response.status}`);
+    const detail = error.detail;
+    const message = typeof detail === "string" ? detail
+      : Array.isArray(detail) ? detail.map((issue) => issue.msg).filter(Boolean).join(". ") : "";
+    throw new Error(message || `Request failed (${response.status})`);
   }
 
   return response.json();
@@ -93,6 +96,7 @@ export interface RecommendResponse {
   session_id: string;
   total_estimated_time: number;
   items: RecommendItem[];
+  resume_positions?: Record<string, number>; // saved paragraph offsets for whole-article reading
 }
 
 export async function getRecommendations(req: RecommendRequest): Promise<RecommendResponse> {
@@ -134,12 +138,12 @@ export interface SegmentResponse {
   publish_date: string | null;
 }
 
-export async function getSegment(contentId: string, segmentId: string): Promise<SegmentResponse> {
-  return apiFetch(`/api/content/${contentId}/segment/${segmentId}`);
+export async function getSegment(contentId: string, segmentId: string, signal?: AbortSignal): Promise<SegmentResponse> {
+  return apiFetch(`/api/content/${contentId}/segment/${segmentId}`, { signal });
 }
 
-export async function getContentSegments(contentId: string): Promise<RecommendResponse> {
-  return apiFetch(`/api/content/${contentId}/segments`);
+export async function getArticleReadingPlan(contentId: string): Promise<RecommendResponse> {
+  return apiFetch(`/api/content/${contentId}/segments`, { params: { resume: "true", include_context: "true" } });
 }
 
 // --- Session Tracking ---
@@ -190,6 +194,8 @@ export interface ArchiveItem {
   status: string;
   created_at: string;
   completion_percent: number;
+  url?: string | null;
+  error_message?: string | null;
 }
 
 export interface ArchiveResponse {
@@ -226,4 +232,57 @@ export async function deleteContent(contentId: string): Promise<{ ok: boolean }>
 
 export async function undeleteContent(contentId: string): Promise<{ ok: boolean }> {
   return apiFetch(`/api/content/${contentId}/undelete`, { method: "POST" });
+}
+
+export interface FeedEntry {
+  title: string;
+  link: string;
+  pubDate: string;
+}
+
+export function getFeed(url: string) {
+  return apiFetch<{ entries: FeedEntry[]; feedTitle: string }>("/api/rss", { params: { url } });
+}
+
+export interface BriefingPassage {
+  id: string;
+  content_id: string;
+  title: string;
+  source: string | null;
+  segment_index: number;
+  paragraph_index: number;
+  text: string;
+}
+
+export interface BriefingEntry {
+  kind: "excerpt" | "takeaway" | "connection" | "tension";
+  text: string;
+  evidence_ids: string[];
+  evidence_quotes?: Record<string, string>;
+}
+
+export interface BriefingResponse {
+  mode: "excerpts" | "synthesis";
+  synthesis_available: boolean;
+  time_budget: number;
+  total_estimated_time: number;
+  entries: BriefingEntry[];
+  evidence: BriefingPassage[];
+  reading_route?: RecommendResponse | null;
+}
+
+export interface BriefingRequest {
+  time_budget: number;
+  topic?: string;
+  content_type?: string;
+  synthesize?: boolean;
+  include_reading_route?: boolean;
+  exclude_content_ids?: string[];
+}
+
+export function getBriefing(request: BriefingRequest): Promise<BriefingResponse> {
+  return apiFetch("/api/recommend/briefing", {
+    method: "POST",
+    body: JSON.stringify(request),
+  });
 }

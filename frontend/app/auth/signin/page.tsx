@@ -1,5 +1,6 @@
 "use client";
 
+import Link from "next/link";
 import { useState } from "react";
 import { signIn } from "next-auth/react";
 
@@ -17,9 +18,12 @@ export default function SignInPage() {
         setLoading(true);
         setError("");
         try {
+            const destination = new URL(window.location.href).searchParams.get("callbackUrl");
+            const redirectTo = destination && new URL(destination, window.location.origin).origin === window.location.origin
+                ? destination : "/";
             const result = await signIn("resend", {
                 email: trimmed,
-                callbackUrl: "/",
+                redirectTo,
                 redirect: false,
             });
             if (result?.error) {
@@ -90,6 +94,7 @@ export default function SignInPage() {
                         </button>
                     </form>
                 )}
+                <Link href="/demo" className="mt-6 block text-center text-sm text-accent underline">Try the public demo</Link>
             </div>
         </main>
     );

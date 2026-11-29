@@ -1,12 +1,12 @@
 "use client";
 
 import { useState } from "react";
-import { RecommendItem, createManualSession } from "@/lib/api";
+import { RecommendItem, RecommendResponse, createManualSession } from "@/lib/api";
 
 interface ReadingPackProps {
     items: RecommendItem[];
     targetTime: number;
-    onBeginSession: (items: RecommendItem[], chunkMode: boolean, contentIds: string[]) => void;
+    onBeginSession: (pack: RecommendResponse, contentIds: string[]) => void;
 }
 
 function contentTypeLabel(type: string): string {
@@ -58,22 +58,13 @@ export default function ReadingPack({ items, targetTime, onBeginSession }: Readi
         if (selectedItems.length === 0) return;
         setError("");
 
-        // Always route through /session/manual for consistent chunk sizing.
-        // Even single-article selections need proper time-fitted slicing —
-        // the recommender only returns segment 0, but /session/manual computes
-        // the correct paragraph_start/paragraph_end for the time budget.
         setLoading(true);
         try {
             const result = await createManualSession({
                 content_ids: selectedItems.map(i => i.content_id),
                 time_budget: targetTime,
             });
-            const isChunk = selectedItems.length > 1;
-            onBeginSession(
-                result.items,
-                isChunk,
-                selectedItems.map(i => i.content_id)
-            );
+            onBeginSession(result, [...new Set(result.items.map((item) => item.content_id))]);
         } catch (err: unknown) {
             setError(err instanceof Error ? err.message : "Failed to start session");
         } finally {
@@ -119,10 +110,12 @@ export default function ReadingPack({ items, targetTime, onBeginSession }: Readi
                 {items.map((item) => {
                     const isSelected = selectedIds.includes(item.segment_id);
                     return (
-                        <div
+                        <button
+                            type="button"
+                            aria-pressed={isSelected}
                             key={item.segment_id}
                             onClick={() => toggleSelection(item.segment_id)}
-                            className={`card cursor-pointer group transition-all duration-300 ${isSelected ? 'border-accent/40 bg-accent/5' : 'border-accent/10 opacity-60 hover:opacity-100 hover:border-accent/20'}`}
+                            className={`card w-full text-left cursor-pointer group transition-all duration-300 ${isSelected ? 'border-accent/40 bg-accent/5' : 'border-accent/10 opacity-60 hover:opacity-100 hover:border-accent/20'}`}
                         >
                             <div className="flex items-start justify-between">
                                 <div className="flex-1 pr-4">
@@ -153,7 +146,7 @@ export default function ReadingPack({ items, targetTime, onBeginSession }: Readi
                                     +
                                 </div>
                             </div>
-                        </div>
+                        </button>
                     );
                 })}
             </div>

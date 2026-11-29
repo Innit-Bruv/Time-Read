@@ -5,6 +5,16 @@ split_paragraphs() instead of raw text.split("\\n\\n") so that content stored
 with single-newline separators is handled correctly.
 """
 
+import re
+
+DISPLAY_WPM = 200
+
+
+def count_words(text: str) -> int:
+    """Count readable words in a Markdown excerpt."""
+    text = re.sub(r"!\[([^\]]*)\]\([^)]*\)|\[([^\]]*)\]\([^)]*\)", r"\1\2", text)
+    return sum(any(character.isalnum() for character in token) for token in text.split())
+
 
 def split_paragraphs(text: str) -> list[str]:
     """Split text into paragraphs, handling both \\n\\n and \\n separators.
