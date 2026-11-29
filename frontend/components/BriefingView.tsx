@@ -3,7 +3,6 @@
 import { useState } from "react";
 import useSWR from "swr";
 import BriefingEdition from "@/components/BriefingEdition";
-import SessionPlan, { SessionOutcome, type RouteProgress } from "@/components/SessionPlan";
 import Reader from "@/components/Reader";
 import { getArticleReadingPlan, getBriefing, type BriefingRequest, type RecommendResponse } from "@/lib/api";
 
@@ -14,8 +13,7 @@ export default function BriefingView({ batch, request, onBack }: {
 }) {
     const [excluded, setExcluded] = useState<string[]>([]);
     const [excerptSources, setExcerptSources] = useState<string[]>([]);
-    const [reader, setReader] = useState<{ pack: RecommendResponse; route: boolean } | null>(null);
-    const [routeProgress, setRouteProgress] = useState<RouteProgress>("ready");
+    const [reader, setReader] = useState<RecommendResponse | null>(null);
     const [opening, setOpening] = useState("");
     const [sourceError, setSourceError] = useState("");
     const { data: edition, error, isValidating, mutate } = useSWR(
@@ -35,7 +33,7 @@ export default function BriefingView({ batch, request, onBack }: {
         setSourceError("");
         try {
             const pack = await getArticleReadingPlan(contentId);
-            setReader({ pack, route: false });
+            setReader(pack);
         } catch (error) {
             setSourceError(error instanceof Error ? error.message : "Could not open this source.");
         } finally {
@@ -43,31 +41,9 @@ export default function BriefingView({ batch, request, onBack }: {
         }
     }
 
-    function openRoute() {
-        if (edition?.reading_route && !isValidating && !opening) {
-            setReader({ pack: edition.reading_route, route: true });
-        }
-    }
-
     if (reader) {
-        const returnFromReader = (finished: boolean) => {
-            if (reader.route) setRouteProgress(finished ? "finished" : "saved");
-            setReader(null);
-        };
-        return (
-            <Reader key={reader.pack.session_id} items={reader.pack.items} resumePositions={reader.pack.resume_positions}
-                onEndSession={() => returnFromReader(false)} onFinishSession={() => returnFromReader(true)} />
-        );
-    }
-
-    if (edition && routeProgress !== "ready") {
-        return (
-            <SessionOutcome edition={edition} progress={routeProgress} onNewSession={onBack}>
-                {sourceError && <p role="alert" className="mb-4 desk-error">{sourceError}</p>}
-                <BriefingEdition edition={edition} topic={request.topic}
-                    onRead={(passage) => readSource(passage.content_id)} opening={opening} />
-            </SessionOutcome>
-        );
+        return <Reader key={reader.session_id} items={reader.items} resumePositions={reader.resume_positions}
+            onEndSession={() => setReader(null)} />;
     }
 
     const currentSources = edition?.evidence.map((passage) => passage.content_id) ?? [];
@@ -85,43 +61,27 @@ export default function BriefingView({ batch, request, onBack }: {
             )}
             {sourceError && <p role="alert" className="desk-error">{sourceError}</p>}
             {edition && (
-                <div className={request.include_reading_route ? "desk-session-grid" : "mx-auto max-w-[720px]"}>
-                    <div className="min-w-0">
-                        <BriefingEdition edition={edition} topic={request.topic}
-                            onRead={edition.reading_route
-                                ? undefined
-                                : (passage) => readSource(passage.content_id)}
-                            opening={opening} />
-                        {edition.reading_route && !error && (
-                            <div className="desk-mobile-continue mb-4">
-                                <button type="button" className="desk-primary" disabled={isValidating || !!opening} onClick={openRoute}>
-                                    Continue to the originals <span aria-hidden="true">→</span>
-                                </button>
-                            </div>
-                        )}
-                        {edition.synthesis_available && !error && edition.mode === "excerpts" && (
-                            <div className="mb-4 rounded border border-accent/25 p-4">
-                                <p role="status" className="mb-3 text-sm text-muted">This edition uses original passages. Gemini couldn’t complete a supported synthesis.</p>
-                                <button type="button" className="desk-link text-sm" disabled={isValidating || !!opening}
-                                    onClick={() => { setExcerptSources(currentSources); setRouteProgress("ready"); void mutate(); }}>
-                                    Retry Gemini
-                                </button>
-                            </div>
-                        )}
-                        {!error && !request.include_reading_route && nextExclusions.length <= 60 && (
-                            <button type="button" className="desk-primary" disabled={isValidating || !!opening}
-                                onClick={() => {
-                                    setSourceError("");
-                                    setExcerptSources([]);
-                                    setRouteProgress("ready");
-                                    setExcluded(nextExclusions);
-                                }}>
-                                Brief me on other reads <span aria-hidden="true">→</span>
+                <div className="mx-auto max-w-[720px]">
+                    <BriefingEdition edition={edition} topic={request.topic}
+                        onRead={(passage) => readSource(passage.content_id)} opening={opening} />
+                    {edition.synthesis_available && !error && edition.mode === "excerpts" && (
+                        <div className="mb-4 rounded border border-accent/25 p-4">
+                            <p role="status" className="mb-3 text-sm text-muted">This edition uses original passages. Gemini couldn’t complete a supported synthesis.</p>
+                            <button type="button" className="desk-link text-sm" disabled={isValidating || !!opening}
+                                onClick={() => { setExcerptSources(currentSources); void mutate(); }}>
+                                Retry Gemini
                             </button>
-                        )}
-                    </div>
-                    {request.include_reading_route && (
-                        <SessionPlan edition={edition} busy={isValidating || !!opening || !!error} onRead={openRoute} />
+                        </div>
+                    )}
+                    {!error && nextExclusions.length <= 60 && (
+                        <button type="button" className="desk-primary" disabled={isValidating || !!opening}
+                            onClick={() => {
+                                setSourceError("");
+                                setExcerptSources([]);
+                                setExcluded(nextExclusions);
+                            }}>
+                            Brief me on other reads <span aria-hidden="true">→</span>
+                        </button>
                     )}
                 </div>
             )}

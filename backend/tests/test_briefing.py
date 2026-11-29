@@ -82,6 +82,15 @@ def test_topic_matches_body_and_next_brief_skips_previous_sources(client, saved_
     assert {p["content_id"] for p in response.json()["evidence"]} == {second}
 
 
+def test_topic_brief_retrieves_relevant_passages_from_a_mixed_article(client, db_session):
+    save(db_session, "Notes from the field",
+         "The harbour's lighthouse was powered by a diesel generator until the new repairs.",
+         "A different story from the same town concerned the annual bake sale and a missing pie.")
+    result = client.post(PATH, json={"time_budget": 1, "topic": "lighthouse", "synthesize": False}).json()
+    assert result["evidence"]
+    assert all("lighthouse" in passage["text"].lower() for passage in result["evidence"])
+
+
 def provider_response(data):
     return {"candidates": [{"content": {"parts": [{"text": json.dumps(data)}]}}]}
 

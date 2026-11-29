@@ -88,14 +88,14 @@ export default function ReadingPack({ items, targetTime, onBeginSession }: Readi
                     </span>
                     <span>Target: {targetTime} min</span>
                 </div>
-                <div className="h-1.5 w-full bg-[#1f1b13] rounded-full overflow-hidden">
+                <div className="h-1.5 w-full bg-accent/15 rounded-full overflow-hidden">
                     <div
                         className={`h-full transition-all duration-300 ${selectedTime > targetTime ? 'bg-amber-500' : 'bg-accent'}`}
                         style={{ width: `${progressPercent}%` }}
                     ></div>
                 </div>
                 {chunkTooShort && (
-                    <p className="text-[11px] text-amber-400/80 uppercase tracking-widest pt-1">
+                    <p className="text-[11px] text-[#8b451f] uppercase tracking-widest pt-1">
                         Each article gets less than 1 min — consider fewer picks
                     </p>
                 )}
@@ -115,7 +115,7 @@ export default function ReadingPack({ items, targetTime, onBeginSession }: Readi
                             aria-pressed={isSelected}
                             key={item.segment_id}
                             onClick={() => toggleSelection(item.segment_id)}
-                            className={`card w-full text-left cursor-pointer group transition-all duration-300 ${isSelected ? 'border-accent/40 bg-accent/5' : 'border-accent/10 opacity-60 hover:opacity-100 hover:border-accent/20'}`}
+                            className={`desk-custom-pick w-full text-left cursor-pointer group transition-all duration-300 ${isSelected ? 'border-accent/40 bg-accent/5' : 'border-accent/10 opacity-60 hover:opacity-100 hover:border-accent/20'}`}
                         >
                             <div className="flex items-start justify-between">
                                 <div className="flex-1 pr-4">
@@ -129,7 +129,7 @@ export default function ReadingPack({ items, targetTime, onBeginSession }: Readi
                                         </span>
                                     </div>
                                     <h4
-                                        className={`text-[22px] leading-snug transition-colors ${isSelected ? 'text-slate-100' : 'text-muted group-hover:text-slate-200'}`}
+                                        className={`text-[22px] leading-snug transition-colors ${isSelected ? 'text-accent' : 'text-muted group-hover:text-accent'}`}
                                         style={{ fontFamily: "var(--font-serif)" }}
                                     >
                                         {item.title}

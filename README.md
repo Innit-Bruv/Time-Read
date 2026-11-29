@@ -65,4 +65,4 @@ Under **More ways to read**, enter a topic and choose **Brief me on this topic**
 
 Set a working Gemini API key in the backend's `GEMINI_API_KEY`. **Brief me** then sends selected passages to Gemini. Gemini 3.8 Flash drafts takeaways, agreements, and differences. If drafting times out or Gemini returns a temporary server error, Flash-Lite retries the draft. TimeRead verifies that each quotation occurs in its source, and a separate Flash-Lite pass checks whether the source passages support each claim. If synthesis is unavailable, the edition shows original excerpts.
 
-The public demo walks through a sample briefing and a timed route into the original text.
+The public demo has two sample reads and the same time controls and reader as the private desk.

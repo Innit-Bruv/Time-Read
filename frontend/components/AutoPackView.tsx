@@ -27,7 +27,7 @@ export default function AutoPackView({ timeBudget, topic, contentType, onStartRe
         <div className="space-y-5">
             {error ? (
                 <div className="space-y-3 text-center">
-                    <p role="alert" className="text-sm text-red-400">{error.message}</p>
+                    <p role="alert" className="desk-error text-sm">{error.message}</p>
                     <Link href="/archive" className="text-sm text-accent underline">Open library</Link>
                 </div>
             ) : pack && !isValidating ? (
@@ -36,7 +36,7 @@ export default function AutoPackView({ timeBudget, topic, contentType, onStartRe
             ) : (
                 <p role="status" className="text-center text-muted">Building your pack…</p>
             )}
-            <button className="btn-ghost w-full" onClick={onBack} disabled={customizing}>Change time or preferences</button>
+            <button className="desk-link" onClick={onBack} disabled={customizing}>Change time or preferences</button>
         </div>
     );
 }

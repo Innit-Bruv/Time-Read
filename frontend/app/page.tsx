@@ -1,10 +1,10 @@
 "use client";
 
-import Link from "next/link";
 import { useState } from "react";
 import AutoPackView from "@/components/AutoPackView";
 import BriefingView from "@/components/BriefingView";
 import Reader from "@/components/Reader";
+import ReadingOutcome from "@/components/ReadingOutcome";
 import ReadingDesk, { DeskHeader, type DeskMode } from "@/components/ReadingDesk";
 import ReadingPack from "@/components/ReadingPack";
 import { createManualSession, getArticleReadingPlan, getRecommendations, type ReadingPick, type RecommendResponse } from "@/lib/api";
@@ -96,6 +96,15 @@ export default function Home() {
     }
 
     if (view === "reading" && pack) {
+        function finishReading() {
+            if (!pick) {
+                if (!pack?.resume_positions) { returnToDesk(); return; }
+                setPick({ plan: pack, resume: false, opening: "", next_heading: null, cover_image: null });
+            }
+            setView("complete");
+            window.scrollTo(0, 0);
+        }
+
         return (
             <Reader
                 key={pack.session_id}
@@ -103,7 +112,7 @@ export default function Home() {
                 resumePositions={pack.resume_positions}
                 onEndSession={returnToDesk}
                 nextSection={pick?.next_heading ?? undefined}
-                onFinishSession={pick ? () => { setView("complete"); window.scrollTo(0, 0); } : undefined}
+                onFinishSession={finishReading}
                 onRequestRound2={selectedIds.length && time ? async () => {
                     setPack(await createManualSession({ content_ids: selectedIds, time_budget: time }));
                 } : undefined}
@@ -117,21 +126,9 @@ export default function Home() {
             <main className="reading-desk">
                 <div className="desk-wrap">
                     <DeskHeader />
-                    <div className="desk-session-body desk-session-outcome">
-                        <section className="desk-plan desk-plan-result desk-bookmark" aria-labelledby="read-outcome">
-                            <h1 id="read-outcome" tabIndex={-1} ref={(heading) => { heading?.focus({ preventScroll: true }); }}>
-                                {pick.next_heading ? "A good place to stop." : "Finished."}
-                            </h1>
-                            <p className="desk-bookmark-title">{article.title}</p>
-                            {pick.next_heading && <p className="text-sm text-muted">Next section · <strong>{pick.next_heading}</strong></p>}
-                            {error && <p className="desk-error" role="alert">{error}</p>}
-                            <div className="desk-pick-actions">
-                                <button className="desk-primary" type="button" onClick={returnToDesk}>Back to the desk</button>
-                                {pick.next_heading && <button className="desk-link" type="button" disabled={!!opening}
-                                    onClick={() => openSavedRead(article)}>{opening ? "Opening…" : "Keep reading"}</button>}
-                            </div>
-                        </section>
-                    </div>
+                    <ReadingOutcome pick={pick} onBack={returnToDesk}
+                        onContinue={pick.next_heading ? () => { void openSavedRead(article); } : undefined}
+                        opening={!!opening} error={error} />
                 </div>
             </main>
         );
@@ -155,33 +152,34 @@ export default function Home() {
     }
 
     return (
-        <main className="mx-auto min-h-screen w-full max-w-[740px] px-5 pb-14">
-            <header className="mb-9 flex items-center justify-between border-b border-accent/15 py-5 sm:mb-12">
-                <button onClick={returnToDesk} className="font-serif text-xl italic text-accent">TimeRead</button>
-                <Link href="/archive" className="text-sm text-accent hover:underline">Library</Link>
-            </header>
-            {error && <p role="alert" className="mb-4 text-center text-sm text-red-400">{error}</p>}
-            {view === "suggested" && time && (
-                <AutoPackView timeBudget={time} topic={topic.trim() || undefined} contentType={type || undefined}
-                    onStartReading={(suggested) => {
-                        setSelectedIds([]);
-                        setPack(suggested);
-                        setView("reading");
-                    }}
-                    onCustomize={customize} customizing={loading} onBack={returnToDesk} />
-            )}
+        <main className="reading-desk">
+            <div className="desk-wrap">
+                <DeskHeader />
+                <div className="desk-session-body mx-auto max-w-[740px]">
+                    {error && <p role="alert" className="mb-4 text-center text-sm desk-error">{error}</p>}
+                    {view === "suggested" && time && (
+                        <AutoPackView timeBudget={time} topic={topic.trim() || undefined} contentType={type || undefined}
+                            onStartReading={(suggested) => {
+                                setSelectedIds([]);
+                                setPack(suggested);
+                                setView("reading");
+                            }}
+                            onCustomize={customize} customizing={loading} onBack={returnToDesk} />
+                    )}
 
-            {view === "customize" && pack && time && (
-                <>
-                    <ReadingPack items={pack.items} targetTime={time}
-                        onBeginSession={(result, contentIds) => {
-                            setPack(result);
-                            setSelectedIds(contentIds);
-                            setView("reading");
-                        }} />
-                    <button className="btn-ghost mt-3 w-full" onClick={() => setView("suggested")}>Back to suggested pack</button>
-                </>
-            )}
+                    {view === "customize" && pack && time && (
+                        <>
+                            <ReadingPack items={pack.items} targetTime={time}
+                                onBeginSession={(result, contentIds) => {
+                                    setPack(result);
+                                    setSelectedIds(contentIds);
+                                    setView("reading");
+                                }} />
+                            <button className="desk-link mt-3" onClick={() => setView("suggested")}>Back to suggested pack</button>
+                        </>
+                    )}
+                </div>
+            </div>
         </main>
     );
 }

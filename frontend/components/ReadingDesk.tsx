@@ -34,10 +34,11 @@ export function DeskHeader({ inLibrary = false, hasCapture = false }: { inLibrar
     );
 }
 
-function PickCard({ pick, onRead, rediscovered }: {
+export function PickCard({ pick, onRead, rediscovered = false, sample = false }: {
     pick: ReadingPick;
     onRead: () => void;
-    rediscovered: boolean;
+    rediscovered?: boolean;
+    sample?: boolean;
 }) {
     const [imageFailed, setImageFailed] = useState(false);
     const first = pick.plan.items[0];
@@ -52,7 +53,7 @@ function PickCard({ pick, onRead, rediscovered }: {
         <article className="desk-pick" aria-labelledby="desk-pick-title">
             <div className="desk-pick-copy">
                 <p className="desk-pick-meta">
-                    {rediscovered ? "From deeper on your shelf" : pick.resume ? "Pick up where you left off" : "A pick from your shelf"}
+                    {sample ? "Sample read" : rediscovered ? "From deeper on your shelf" : pick.resume ? "Pick up where you left off" : "A pick from your shelf"}
                     <span aria-hidden="true"> · </span>
                     {formatReadingTime(pick.plan.total_estimated_time)}
                 </p>
