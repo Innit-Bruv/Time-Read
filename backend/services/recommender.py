@@ -10,6 +10,7 @@ from sqlalchemy.orm import load_only, Session
 
 from models.content import Content, ReadingSession, Segment
 from services.embedder import EMBEDDING_MODEL, generate_embedding
+from services.extractor import is_x_error_page
 from services.text_utils import DISPLAY_WPM, count_words, split_paragraphs
 
 logger = logging.getLogger(__name__)
@@ -57,6 +58,8 @@ def _articles(db: Session, content_ids: list[uuid.UUID] | None = None) -> dict[u
 
     articles: dict[uuid.UUID, Article] = {}
     for content, segment, completed, paragraph_end in query:
+        if content.content_type == "twitter_thread" and is_x_error_page(segment.text):
+            continue
         article = articles.get(content.id)
         if article is None:
             article = articles[content.id] = Article(content, [], [])

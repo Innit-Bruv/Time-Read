@@ -13,7 +13,7 @@ from auth import verify_api_key
 from db.database import get_db
 from models.content import Content
 from models.schemas import IngestRequest, IngestResponse, ContentStatusResponse
-from services.extractor import PDF_LIMIT, ExtractionError, extract_pdf_bytes, fetch_public
+from services.extractor import PDF_LIMIT, ExtractionError, extract_pdf_bytes, fetch_public, is_x_error_page
 from tasks.process_content import mark_failed, process_content_task, run_pipeline, store_extraction
 
 router = APIRouter(dependencies=[Depends(verify_api_key)])
@@ -78,7 +78,8 @@ def ingest_content(req: IngestRequest, background: BackgroundTasks, db: Session 
     if last_update and last_update.tzinfo is None:
         last_update = last_update.replace(tzinfo=timezone.utc)
     stale = content.status in {"pending", "processing"} and last_update and last_update < cutoff
-    if content.status == "failed" or stale:
+    broken_x_save = content.content_type == "twitter_thread" and is_x_error_page(content.clean_text or "")
+    if content.status == "failed" or stale or (content.status == "ready" and broken_x_save):
         content.status = "pending"
         content.error_message = None
         content.updated_at = now

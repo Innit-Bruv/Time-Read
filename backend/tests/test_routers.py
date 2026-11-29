@@ -70,6 +70,32 @@ def test_ingest_queue_and_duplicate_use_same_record(client, monkeypatch):
     publish.assert_called_once()
 
 
+def test_x_error_saved_as_ready_is_hidden_from_reading_and_can_retry(client, article, monkeypatch):
+    from tasks import process_content
+
+    shell = ("We've detected that JavaScript is disabled in this browser. "
+             "Please use a supported browser to continue using x.com.")
+    item_id, (segment_id,) = article("Broken X save", shell, clean_text=shell, content_type="twitter_thread")
+    record = client.get("/archive").json()["items"][0]
+    assert record["status"] == "failed"
+    assert client.get(f"/content/{item_id}/segment/{segment_id}").status_code == 409
+    assert client.post("/recommend/auto-pack", json={"time_budget": 5}).status_code == 404
+
+    def process(*, args, retry):
+        process_content.run_pipeline(args[0])
+
+    monkeypatch.setattr(process_content.process_content_task, "apply_async", process)
+    monkeypatch.setattr(process_content, "fetch_and_extract", lambda *_: {
+        "title": "Recovered X article",
+        "clean_text": "This is the real article.",
+    })
+    response = client.post("/ingest", json={"url": record["url"]})
+    assert response.json()["content_id"] == item_id
+    reopened = client.get(f"/content/{item_id}/segments").json()["items"][0]
+    loaded = client.get(f"/content/{item_id}/segment/{reopened['segment_id']}").json()
+    assert loaded["text"] == "This is the real article."
+
+
 def test_failed_ingest_can_retry_and_restore_preserves_segments(client, monkeypatch):
     from tasks import process_content
 

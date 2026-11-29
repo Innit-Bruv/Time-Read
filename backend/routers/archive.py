@@ -9,6 +9,7 @@ from auth import verify_api_key
 from db.database import get_db
 from models.content import Content, Segment
 from models.schemas import ArchiveItem, ArchiveResponse
+from services.extractor import is_x_error_page
 from services.recommender import reading_progress
 from services.text_utils import count_words, split_paragraphs
 
@@ -72,6 +73,8 @@ def get_archive(
 
     items = []
     for content in contents:
+        broken_x_save = (content.status == "ready" and content.content_type == "twitter_thread"
+                         and is_x_error_page(content.clean_text or ""))
         words = word_counts[content.id]
         completion = 100 if content.is_finished else round(100 * read_counts[content.id] / words, 1) if words else 0
         items.append(ArchiveItem(
@@ -80,10 +83,10 @@ def get_archive(
             source=content.source,
             url=content.url if content.url.startswith(("https://", "http://")) else None,
             content_type=content.content_type,
-            status=content.status,
-            estimated_time=content.estimated_time or 0,
+            status="failed" if broken_x_save else content.status,
+            estimated_time=0 if broken_x_save else content.estimated_time or 0,
             created_at=content.created_at,
-            completion_percent=completion,
-            error_message=content.error_message,
+            completion_percent=0 if broken_x_save else completion,
+            error_message="X returned an error page. Retry to fetch the original." if broken_x_save else content.error_message,
         ))
     return ArchiveResponse(items=items, total=total, page=page, limit=limit)

@@ -26,6 +26,12 @@ class ExtractionError(Exception):
     """Content could not be fetched or extracted."""
 
 
+def is_x_error_page(text: str) -> bool:
+    text = " ".join(text.casefold().replace("’", "'").split())
+    return ("javascript is disabled" in text and "supported browser" in text
+            or "something went wrong, but don't fret" in text)
+
+
 def fetch_public(url: str, *, limit: int = PDF_LIMIT) -> httpx.Response:
     """Stream a bounded public response, checking every redirect before connecting."""
     try:
@@ -104,14 +110,18 @@ def fetch_and_extract(url: str, content_type: str) -> dict:
     if "application/pdf" in response.headers.get("content-type", ""):
         return extract_pdf_bytes(response.content, source=urlsplit(url).hostname)
 
+    x_page = urlsplit(source_url).hostname in {"x.com", "www.x.com", "twitter.com", "www.twitter.com", "mobile.twitter.com"}
+    if x_page and is_x_error_page(html):
+        raise ExtractionError("extraction_failed: X returned an error page instead of the post")
+
     # Try trafilatura first (best for most articles)
     result = _extract_trafilatura(html, source_url)
-    if result and len(result.get("clean_text", "").split()) >= 100:
+    if result and len(result.get("clean_text", "").split()) >= 100 and not (x_page and is_x_error_page(result["clean_text"])):
         return result
 
     # Fallback: newspaper3k
     result = _extract_newspaper(html, source_url)
-    if result and len(result.get("clean_text", "").split()) >= 100:
+    if result and len(result.get("clean_text", "").split()) >= 100 and not (x_page and is_x_error_page(result["clean_text"])):
         return result
 
     raise ExtractionError("extraction_failed: could not extract sufficient content")
@@ -203,6 +213,59 @@ def _extract_newspaper(html: str, url: str) -> Optional[dict]:
         return None
 
 
+def _x_image(media: dict) -> str | None:
+    url = (media.get("media_info") or {}).get("original_img_url")
+    if isinstance(url, str) and urlsplit(url).scheme == "https" and urlsplit(url).hostname == "pbs.twimg.com":
+        return url
+    return None
+
+
+def _extract_x_article(article: dict, author: str | None, source: str | None) -> dict:
+    content = article.get("content") or {}
+    entities = {str(entry.get("key")): entry.get("value") or {} for entry in content.get("entityMap") or []}
+    images = {str(entry.get("media_id")): _x_image(entry) for entry in article.get("media_entities") or []}
+    prefixes = {"header-one": "# ", "header-two": "## ", "header-three": "### ",
+                "blockquote": "> ", "ordered-list-item": "1. ", "unordered-list-item": "- "}
+    blocks = []
+    has_text = False
+    for block in content.get("blocks") or []:
+        kind = block.get("type")
+        if kind != "atomic":
+            text = (block.get("text") or "").strip()
+            if text:
+                blocks.append(prefixes.get(kind, "") + text)
+                has_text = True
+            continue
+
+        for entity_range in block.get("entityRanges") or []:
+            entity = entities.get(str(entity_range.get("key")), {})
+            data = entity.get("data") or {}
+            if entity.get("type") == "MEDIA":
+                for item in data.get("mediaItems") or []:
+                    if image := images.get(str(item.get("mediaId"))):
+                        blocks.append(f"![Article image]({image})")
+            if entity.get("type") == "TWEET" and str(data.get("tweetId", "")).isdigit():
+                blocks.append(f"[Referenced post on X](https://x.com/i/status/{data['tweetId']})")
+
+    text = "\n\n".join(blocks)
+    words = count_words(text)
+    if not has_text or not words or is_x_error_page(text):
+        raise ExtractionError("extraction_failed: X did not provide the article text")
+    try:
+        published = datetime.fromisoformat(article.get("created_at") or "")
+    except (ValueError, TypeError):
+        published = None
+    return {
+        "clean_text": text,
+        "title": article.get("title") or "Article on X",
+        "author": author,
+        "source": source,
+        "word_count": words,
+        "cover_image": _x_image(article.get("cover_media") or {}),
+        "publish_date": published,
+    }
+
+
 def _extract_twitter(url: str) -> dict:
     """Read the author's available posts in a public X thread."""
     parsed = urlsplit(url)
@@ -214,6 +277,9 @@ def _extract_twitter(url: str) -> dict:
             payload = fetch_public(f"https://api.fxtwitter.com/2/thread/{post_id[1]}").json()
             focal = payload.get("status") or {}
             author = focal.get("author") or {}
+            name = author.get("name") or author.get("screen_name")
+            if isinstance(focal.get("article"), dict):
+                return _extract_x_article(focal["article"], name, parsed.hostname)
             author_id = author.get("id")
             posts = {focal.get("id"): focal}
             for post in payload.get("thread") or []:
@@ -224,8 +290,7 @@ def _extract_twitter(url: str) -> dict:
                 if post.get("text", "").strip()
             ]
             text = "\n\n".join(parts)
-            if count_words(text):
-                name = author.get("name") or author.get("screen_name")
+            if count_words(text) and not is_x_error_page(text):
                 return {
                     "clean_text": text,
                     "source": parsed.hostname,
@@ -237,9 +302,11 @@ def _extract_twitter(url: str) -> dict:
             logger.debug("Structured X extraction unavailable", exc_info=True)
 
     html = fetch_public(mirror_url).text
+    if is_x_error_page(html):
+        raise ExtractionError("extraction_failed: X returned an error page instead of the post")
     for extract in (_extract_trafilatura, _extract_newspaper):
         result = extract(html, mirror_url)
-        if result and count_words(result["clean_text"]) >= 30:
+        if result and count_words(result["clean_text"]) >= 30 and not is_x_error_page(result["clean_text"]):
             result["source"] = parsed.hostname
             return result
     raise ExtractionError("extraction_failed: could not extract readable X content")

@@ -122,6 +122,53 @@ class TestFetchAndExtract:
 
 
 class TestExtractTwitter:
+    def test_x_article_uses_content_blocks_when_post_text_is_empty(self):
+        from services.extractor import fetch_and_extract
+
+        cover = "https://pbs.twimg.com/media/cover.jpg"
+        image = "https://pbs.twimg.com/media/chart.jpg"
+        article = {
+            "title": "A long-form article",
+            "created_at": "2026-04-07T18:13:15.000Z",
+            "cover_media": {"media_info": {"original_img_url": cover}},
+            "media_entities": [{"media_id": "5", "media_info": {"original_img_url": image}}],
+            "content": {
+                "blocks": [
+                    {"type": "header-two", "text": "The method"},
+                    {"type": "unstyled", "text": "This is the real body of the article."},
+                    {"type": "atomic", "text": " ", "entityRanges": [{"key": 0}]},
+                ],
+                "entityMap": [
+                    {"key": "0", "value": {"type": "MEDIA", "data": {"mediaItems": [{"mediaId": "5"}]}}},
+                ],
+            },
+        }
+        response = MagicMock()
+        response.json.return_value = {
+            "status": {"id": "123", "text": "", "author": {"name": "An author"}, "article": article},
+            "thread": [],
+        }
+        with patch("services.extractor.fetch_public", return_value=response) as fetch:
+            result = fetch_and_extract("https://x.com/author/status/123", "twitter_thread")
+        fetch.assert_called_once_with("https://api.fxtwitter.com/2/thread/123")
+        assert result["title"] == article["title"]
+        assert result["author"] == "An author"
+        assert result["cover_image"] == cover
+        assert result["clean_text"] == f"## The method\n\nThis is the real body of the article.\n\n![Article image]({image})"
+
+    def test_x_error_page_is_rejected_even_if_it_has_enough_words(self):
+        import httpx
+        import pytest
+        from services.extractor import ExtractionError, fetch_and_extract
+
+        shell = ("We've detected that JavaScript is disabled in this browser. Please enable JavaScript "
+                 "or switch to a supported browser to continue using x.com. ") * 6
+        with patch("services.extractor.fetch_public", side_effect=[
+            httpx.Response(200, json={"status": None}),
+            httpx.Response(200, text=shell),
+        ]), pytest.raises(ExtractionError, match="X returned an error page"):
+            fetch_and_extract("https://x.com/author/status/123", "twitter_thread")
+
     def test_rewrites_x_com_to_fxtwitter(self):
         """Twitter URLs must be rewritten to fxtwitter.com before fetching."""
         import httpx

@@ -10,6 +10,7 @@ from auth import verify_api_key
 from db.database import get_db
 from models.content import Content, Segment, ReadingSession, UserStats
 from models.schemas import ArticleReadingPlan, ManualSessionRequest, RecommendResponse, SegmentResponse, TrackRequest, TrackResponse
+from services.extractor import is_x_error_page
 from services.recommender import article_pack, manual_pack
 from services.text_utils import split_paragraphs
 
@@ -32,6 +33,8 @@ def get_segment(content_id: uuid.UUID, segment_id: uuid.UUID, db: Session = Depe
     content = db.query(Content).filter(Content.id == content_id).first()
     if not content or content.is_deleted:
         raise HTTPException(status_code=404, detail="Content not found")
+    if content.content_type == "twitter_thread" and is_x_error_page(segment.text):
+        raise HTTPException(status_code=409, detail="X returned an error page. Retry this item from your library.")
 
     total_segments = (
         db.query(func.count(Segment.id))
